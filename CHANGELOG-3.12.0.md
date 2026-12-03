@@ -24,7 +24,7 @@ Includes everything from 3.11.1 (taskbar icon, smoother window, faster lists, or
 ## Libraries
 
 - PyMuPDF 2.2 (MuPDF 1.28.6), Pillow 13, CustomTkinter 6, pikepdf 10.18, tkinterdnd2 0.7, FFmpeg 9.0.2 (imageio-ffmpeg 0.8.2), pillow-heif 1.9, new: pyoxipng 9.1 (MIT). Same output sizes for photos and PDFs on the benchmark set; PDF compression 6–10 % faster.
-- PyMuPDF 2 lists an optional AI text-layout stack (onnxruntime, numpy and others, about 120 MB) as dependencies; Nexus Optimizer uses only the core and installs it without them (requirements-pymupdf.txt), so the installer does not grow.
+- PyMuPDF 2 lists an optional AI text-layout stack (onnxruntime, numpy and others, about 120 MB) as dependencies; Nexus Optimizer uses only the core: it is installed without them (requirements-pymupdf.txt) and the build leaves out the ~50 MB of ONNX layout models the package ships. The installer grows only by the newer FFmpeg (72 → 77 MB).
 
 ## Verification
 
