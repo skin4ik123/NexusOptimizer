@@ -439,7 +439,7 @@ def test_virtual_twain_cancel_and_jam():
 def _pump(app, until, timeout):
     t0 = time.time()
     while time.time() - t0 < timeout:
-        app.update()
+        app.processEvents()
         if until():
             return True
         time.sleep(0.03)
@@ -451,6 +451,8 @@ def test_scan_section_end_to_end():
     backs, check what the user would see, rotate a page, save the PDF."""
     needs_virtual_scanner()
     import pymupdf as fitz
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import qt_harness as qh
     d = Path(tempfile.mkdtemp(prefix="nexus_e2e_"))
     saved_store = nexus.ScanSessionStore.DIR, nexus.ScanSessionStore.FILE
     saved_settings = nexus.load_settings()
@@ -464,7 +466,7 @@ def test_scan_section_end_to_end():
         saved_log_exc(where, e)
 
     nexus._log_exc = record
-    app = None
+    app = window = None
     try:
         nexus.ScanSessionStore.DIR = d / "session"
         nexus.ScanSessionStore.FILE = d / "session" / "pages.json"
@@ -477,33 +479,33 @@ def test_scan_section_end_to_end():
         nexus.save_settings(s)
         with Env(NEXUS_VSCAN_PAGES=3, NEXUS_VSCAN_BLANK_BACKS=1, NEXUS_VSCAN_SKEW=1.8,
                  NEXUS_VSCAN_DELAY_MS=20):
-            app = nexus.App()
-            app.show("scan")
-            sec = app.current
+            app, window = qh.start(nexus)
+            sec = qh.section(app, window, "scan")
             assert _pump(app, lambda: sec.devices, 40), "devices were not listed"
-            assert sec._selected_device().key == f"twain64:{VIRTUAL}", sec.devices
-            sec._scan()
-            assert sec.scan_btn.cget("text") == nexus.t("scan_cancel"), "Scan turns into Stop"
+            assert sec.selected_device().key == f"twain64:{VIRTUAL}", sec.devices
+            sec.scan()
+            assert sec.scan_btn.text() == nexus.t("scan_cancel"), "Scan turns into Stop"
             assert _pump(app, lambda: sec._job is None and not sec.is_running, 90), "no finish"
         info = sec._job_info
         assert len(sec.pages) == 3, f"3 fronts kept, 3 blank backs skipped: {sec.pages}"
         assert info["blank"] == 3 and info["straight"] == 3, info
-        assert sec.scan_btn.cget("text") == nexus.t("scan_btn")
-        assert len(sec._page_cards) == 3, "a card for every page"
+        assert sec.scan_btn.text() == nexus.t("scan_btn")
+        assert sec.grid.model().rowCount() == 3, "a card for every page"
+        assert _pump(app, lambda: len(sec.grid.model().thumbs) == 3, 20), "every card shows its page"
         assert nexus.ScanSessionStore.load() == sec.pages, "the session is on disk"
         for p in sec.pages:
             assert abs(nexus.detect_skew_angle(Image.open(p))) <= 0.25, p
 
         first = sec.pages[0]
         first_bytes = Path(first).read_bytes()
-        sec._page_sel = {first}
-        sec._rotate_selected(270)
+        sec.select_pages([first])
+        sec.rotate_selected(270)
         assert _pump(app, lambda: nexus.ScanSessionStore.rotation(first) == 270 and not sec._edit_busy, 20), "rotation did not apply"
         assert Path(first).read_bytes() == first_bytes, "turning a page never reencodes its pixels"
         with nexus.ScanSessionStore.open_image(sec.pages[0]) as im:
             assert im.width > im.height, "the first page is now landscape"
 
-        sec._save_one_pdf()
+        sec.save_one_pdf()
         out_dir = d / "out"
         assert _pump(app, lambda: not sec.is_running and list(out_dir.glob("*.pdf")), 90)
         pdf = next(out_dir.glob("*.pdf"))
@@ -519,12 +521,13 @@ def test_scan_section_end_to_end():
         assert not swallowed, f"errors caught and logged during the scenario: {swallowed}"
     finally:
         nexus._log_exc = saved_log_exc
-        if app is not None:
+        if window is not None:
             try:
-                app.current.on_leave()
-                app.destroy()
+                qh.close(app, window)
             except Exception:
                 pass
+            nexus.app_closing.clear()
+            nexus.stop_flag.clear()
         nexus.save_settings(saved_settings)
         nexus.ScanSessionStore.DIR, nexus.ScanSessionStore.FILE = saved_store
         shutil.rmtree(d, ignore_errors=True)

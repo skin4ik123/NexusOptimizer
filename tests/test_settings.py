@@ -1,4 +1,4 @@
-"""Every user setting, driven through the real window, with checks on the files
+"""Every user setting, driven through the real Qt window, with checks on the files
 it produces: PDF profiles and custom DPI/quality, grey mode, originals,
 output folder, file names, subfolders, target size, workers, sorting, merge;
 photo profiles, formats, PNG effort, size, smart mode, target size; every
@@ -6,7 +6,7 @@ video profile, codec/container pairs, height, metadata, audio, CRF, GPU
 fallback; scanner Save PDF with and without compression; themes, language;
 and that the settings survive a restart. All inputs are generated.
 
-Run:  python tests/test_settings.py   (needs a display; xvfb-run on Linux)
+Run:  python tests/test_settings.py   (headless on Linux, real desktop on Windows)
 """
 import io
 import os
@@ -24,7 +24,9 @@ os.environ.update(APPDATA=str(root / "roaming"), LOCALAPPDATA=str(root / "local"
 (root / "temp").mkdir(exist_ok=True)
 tempfile.tempdir = str(root / "temp")
 sys.argv = [sys.argv[0]]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import qt_harness as qh  # noqa: E402
 import NexusPDFOptimizer as nx  # noqa: E402
 from PIL import Image, ImageDraw, ImageFilter  # noqa: E402
 
@@ -35,9 +37,7 @@ _log_exc = nx._log_exc
 
 
 def _record(where, error=None):
-    # tkdnd 2.9.5 is built for Tcl 8.6; a Python on Tcl 9 runs without it
-    if where != "tkdnd init":
-        errors.append(f"{where}: {error!r}")
+    errors.append(f"{where}: {error!r}")
     _log_exc(where, error)
 
 
@@ -51,20 +51,21 @@ def check(name, condition, detail=""):
 
 
 if RESTART:
-    app = nx.App()
-    app.update()
-    pdf = (app.show("pdf"), app.current)[1]
-    got = (pdf.preset_map[pdf.preset_var.get()], pdf.dpi_var.get(), pdf.q_var.get(), pdf.gray_var.get(),
-           pdf.move_var.get(), pdf.rename_var.get(), pdf.target_var.get(), pdf.outdir_var.get(), pdf.workers_var.get())
+    app, window = qh.start(nx)
+    pdf = qh.section(app, window, "pdf")
+    got = (pdf.preset(), pdf.dpi_slider.value(), pdf.q_slider.value(), pdf.gray_toggle.isChecked(),
+           pdf.move_toggle.isChecked(), pdf.rename_edit.text(), pdf.target_edit.text(), pdf.outdir_edit.text(),
+           pdf.workers_combo.currentText())
     check("pdf settings restored", got == ("custom", 111, 66, True, False, "{name}_p", "2.5", str(root), "4"), got)
-    img = (app.show("img"), app.current)[1]
-    got = (img.q_var.get(), img.max_var.get(), img.fmt_var.get(), img.smart_var.get(),
-           img._effort_map.get(img.effort_var.get()), img.rename_var.get())
+    img = qh.section(app, window, "img")
+    got = (img.q_slider.value(), img.max_edit.text(), img.fmt_combo.currentText(), img.smart_toggle.isChecked(),
+           img.effort(), img.rename_edit.text())
     check("photo settings restored (empty template too)", got == (61, "1500", "WEBP", False, "smallest", ""), got)
-    vid = (app.show("vid"), app.current)[1]
-    check("video settings restored", (vid.codec_var.get(), vid.crf_var.get(), vid.height_var.get(), vid.metadata_var.get())
-          == ("H.265", 30, "480", False))
-    app.destroy()
+    vid = qh.section(app, window, "vid")
+    got = (vid.codec_combo.currentText(), vid.crf_slider.value(), vid.height_edit.text(), vid.metadata_toggle.isChecked())
+    check("video settings restored", got == ("H.265", 30, "480", False), got)
+    window._close_done = True  # no cleanup: the main run continues with this profile
+    window.close()
     sys.exit(1 if failed else 0)
 
 # ---------------------------------------------------------------- inputs
@@ -166,34 +167,24 @@ def images_of(path):
 settings = nx.load_settings()
 settings.update(sound=False, scan_open_folder=False, last_section="pdf")
 nx.save_settings(settings)
-app = nx.App()
-app.geometry("1000x700+0+0")
-app.update()
+app, window = qh.start(nx)
 
 
 def pump(condition, timeout=600):
-    end = time.monotonic() + timeout
-    while time.monotonic() < end:
-        app.update()
-        if condition():
-            return True
-        time.sleep(0.02)
-    return False
+    return qh.pump(app, condition, timeout)
 
 
 def section(name):
-    app.show(name)
-    return app.current
+    return qh.section(app, window, name)
 
 
 def run(sec, paths, timeout=900):
-    sec._clear()
+    sec.clear_files()
     sec.add_paths([str(p) for p in paths])
-    pump(lambda: not sec._row_backlog, 60)
-    sec._start()
+    sec.start()
     done = pump(lambda: not sec.is_running, timeout)
     pump(lambda: False, 0.3)
-    return done, {p: sec._rows[p]["state"] for p in sec.files if p in sec._rows}
+    return done, {p: sec._states.get(p) for p in sec.files}
 
 
 try:
@@ -202,8 +193,7 @@ try:
     inv = {v: k for k, v in sec.preset_map.items()}
     sizes = {}
     for key in ("smart", "aggressive", "max", "balanced", "quality", "structure", "images", "custom"):
-        sec.preset_var.set(inv[key])
-        sec._preset_change(inv[key])
+        sec.preset_combo.setCurrentText(inv[key])
         _d, files = copies([scan_text, scan_color, word], "pdf-" + key)
         ok, states = run(sec, files)
         check(f"pdf profile {key}: every file processed", ok and all(v in ("done", "warn", "unchanged") for v in states.values()), states)
@@ -221,86 +211,83 @@ try:
                   [i["len"] for i in images_of(scan_color)] == [i["len"] for i in images_of(outs["scan_color"])])
     check("pdf profiles order: max <= aggressive <= balanced <= quality",
           sizes.get("max", 0) <= sizes.get("aggressive", 0) <= sizes.get("balanced", 0) <= sizes.get("quality", 1 << 40), sizes)
-    sec.preset_var.set(inv["custom"])
-    sec._preset_change(inv["custom"])
+    sec.preset_combo.setCurrentText(inv["custom"])
     widths = {}
     for dpi in (80, 200):
-        sec.dpi_var.set(dpi)
-        sec.q_var.set(60)
+        sec.dpi_slider.setValue(dpi)
+        sec.q_slider.setValue(60)
         _d, files = copies([scan_color], f"pdf-dpi{dpi}")
         ok, _s = run(sec, files)
         widths[dpi] = images_of(sec.files[0])[0]["w"] if ok else 0
     inches = 595 / 72
     check("pdf custom DPI sets the image density", abs(widths[80] / inches - 80) < 12 and abs(widths[200] / inches - 200) < 25, widths)
-    sec.dpi_var.set(130)
-    sec.q_var.set(85)
+    sec.dpi_slider.setValue(130)
+    sec.q_slider.setValue(85)
     _d, files = copies([scan_text], "pdf-q85")
     run(sec, files)
     check("pdf custom quality 85 keeps grey levels", "/CCITTFaxDecode" not in {i["filter"] for i in images_of(sec.files[0])})
-    sec.preset_var.set(inv["smart"])
-    sec._preset_change(inv["smart"])
-    sec.gray_var.set(True)
+    sec.preset_combo.setCurrentText(inv["smart"])
+    sec.gray_toggle.setChecked(True)
     _d, files = copies([scan_color], "pdf-grey")
     ok, states = run(sec, files)
     spaces = {i["cs"] for i in images_of(sec.files[0])}
     check("pdf grey mode makes a colour scan grey", ok and spaces == {"/DeviceGray"}, (states, spaces))
-    sec.gray_var.set(False)
+    sec.gray_toggle.setChecked(False)
     folder, files = copies([scan_color], "pdf-move")
-    sec.move_var.set(True)
+    sec.move_toggle.setChecked(True)
     run(sec, files)
     check("pdf originals moved to original/", (folder / "original" / "scan_color.pdf").is_file() and not Path(files[0]).exists(), os.listdir(folder))
     folder, files = copies([scan_color], "pdf-keep")
-    sec.move_var.set(False)
+    sec.move_toggle.setChecked(False)
     run(sec, files)
     check("pdf originals renamed _original_ when not moved", (folder / "_original_scan_color.pdf").is_file(), os.listdir(folder))
-    sec.move_var.set(True)
+    sec.move_toggle.setChecked(True)
     folder, files = copies([scan_color], "pdf-outdir")
     outdir = Path(tempfile.mkdtemp(prefix="out-", dir=root))
-    sec.outdir_var.set(str(outdir))
+    sec.outdir_edit.setText(str(outdir))
     run(sec, files)
     check("pdf output folder: result there, source untouched", Path(files[0]).is_file() and len(os.listdir(outdir)) == 1, os.listdir(outdir))
-    sec.outdir_var.set("")
+    sec.outdir_edit.setText("")
     folder, files = copies([scan_color], "pdf-rename")
-    sec.rename_var.set("{name}_x_{date}")
+    sec.rename_edit.setText("{name}_x_{date}")
     run(sec, files)
     check("pdf file name template", any(re.fullmatch(r"scan_color_x_\d{8}\.pdf", n) for n in os.listdir(folder)), os.listdir(folder))
     folder, files = copies([scan_color], "pdf-samename")
-    sec.rename_var.set("")
+    sec.rename_edit.setText("")
     run(sec, files)
     check("pdf empty template keeps the name", (folder / "scan_color.pdf").is_file() and (folder / "original" / "scan_color.pdf").is_file(), os.listdir(folder))
-    sec.rename_var.set("{name}_nexus")
+    sec.rename_edit.setText("{name}_nexus")
     folder = Path(tempfile.mkdtemp(prefix="pdf-recurse-", dir=root))
     (folder / "sub").mkdir()
     shutil.copy(scan_color, folder)
     shutil.copy(word, folder / "sub")
     for flag in (False, True):
-        sec.recurse_var.set(flag)
-        sec._clear()
+        sec.recurse_toggle.setChecked(flag)
+        sec.clear_files()
         sec.add_paths([str(folder)])
         check(f"pdf include subfolders = {flag}", len(sec.files) == (2 if flag else 1), sec.files)
-    sec.recurse_var.set(False)
+    sec.recurse_toggle.setChecked(False)
     _d, files = copies([scan_color], "pdf-target")
-    sec.target_var.set("0.15")
+    sec.target_edit.setText("0.15")
     ok, states = run(sec, files)
     size = os.path.getsize(sec.files[0])
     check("pdf target size met or reported", ok and (size <= 0.15 * 1048576 or states[sec.files[0]] == "warn"), (size, states))
-    sec.target_var.set("0")
+    sec.target_edit.setText("0")
     for multi, workers in ((False, nx.t("auto")), (True, "2")):
-        sec.multi_var.set(multi)
-        sec.workers_var.set(workers)
+        sec.multi_toggle.setChecked(multi)
+        sec.workers_combo.setCurrentText(workers)
         _d, files = copies([scan_text, scan_color], f"pdf-multi{multi}")
         ok, states = run(sec, files)
         check(f"pdf all cores = {multi}, workers {workers}", ok and all(v == "done" for v in states.values()), states)
-    sec.multi_var.set(True)
-    sec.workers_var.set(nx.t("auto"))
+    sec.multi_toggle.setChecked(True)
+    sec.workers_combo.setCurrentText(nx.t("auto"))
     _d, files = copies([scan_text, scan_color, word], "pdf-sort")
-    sec._clear()
+    sec.clear_files()
     sec.add_paths(files)
     for mode, key in (("name", lambda p: Path(p).name.lower()), ("size", lambda p: -os.path.getsize(p)), ("added", None)):
-        sec._sort_var.set(next(k for k, v in sec._sort_labels.items() if v == mode))
-        sec._on_sort()
-        expect = [str(sec._rows[p]["frame"]) for p in (sorted(files, key=key) if key else files)]
-        check(f"pdf sort by {mode}", [str(w) for w in sec.rowsarea.pack_slaves()] == expect)
+        sec.sort_combo.setCurrentText(next(k for k, v in sec._sort_labels.items() if v == mode))
+        expect = sorted(files, key=key) if key else files
+        check(f"pdf sort by {mode}", sec.list.model_.paths == expect and sec.files == expect, sec.list.model_.paths)
     _d, files = copies([form, word], "pdf-fonts")
     ok, states = run(sec, files)
     form_out, word_out = sec.files
@@ -309,87 +296,82 @@ try:
         values = [w.field_value for w in doc[0].widgets()]
     check("pdf form keeps its field", values == ["EVORA"], values)
     merged = root / "merged.pdf"
-    asked = nx.filedialog.asksaveasfilename
-    nx.filedialog.asksaveasfilename = lambda **kw: str(merged)
-    try:
-        sec._clear()
-        sec.add_paths([scan_text, word])
-        sec._merge_pdfs()
-        pump(lambda: not sec.is_running and merged.exists(), 120)
-    finally:
-        nx.filedialog.asksaveasfilename = asked
+    sec.save_file_dialog = lambda title, name: str(merged)
+    sec.clear_files()
+    sec.add_paths([scan_text, word])
+    sec.merge_pdfs()
+    pump(lambda: not sec.is_running and merged.exists(), 120)
     with fitz.open(merged) as doc:
         check("pdf merge", doc.page_count == 4, doc.page_count)
-    sec.preset_var.set(inv["custom"])
-    sec._preset_change(inv["custom"])
-    sec.dpi_var.set(111)
-    sec.q_var.set(66)
-    sec.gray_var.set(True)
-    sec.move_var.set(False)
-    sec.rename_var.set("{name}_p")
-    sec.target_var.set("2.5")
-    sec.outdir_var.set(str(root))
-    sec.workers_var.set("4")
-    nx.save_settings(sec._collect())
+    sec.preset_combo.setCurrentText(inv["custom"])
+    sec.dpi_slider.setValue(111)
+    sec.q_slider.setValue(66)
+    sec.gray_toggle.setChecked(True)
+    sec.move_toggle.setChecked(False)
+    sec.rename_edit.setText("{name}_p")
+    sec.target_edit.setText("2.5")
+    sec.outdir_edit.setText(str(root))
+    sec.workers_combo.setCurrentText("4")
+    nx.save_settings(sec.collect_settings())
 
     # ------------------------------------------------------------ photos
     sec = section("img")
     for label, (key, side, quality) in sec.img_presets.items():
         if key == "custom":
             continue
-        sec.img_preset_var.set(label)
-        sec._on_img_preset(label)
+        sec.preset_combo.setCurrentText(label)
+        sec._on_preset(label)
         _d, files = copies(photos, "img-" + key)
         ok, states = run(sec, files)
         dims = [Image.open(p).size for p in sec.files]
         fits = all(max(d) <= side for d in dims) if side else all(max(d) == 3000 for d in dims)
-        check(f"photo profile {key}", ok and fits and sec.q_var.get() == quality and all(v == "done" for v in states.values()), (states, dims))
+        check(f"photo profile {key}", ok and fits and sec.q_slider.value() == quality and all(v == "done" for v in states.values()), (states, dims))
     for fmt, ext in (("WEBP", ".webp"), ("PNG", ".png"), ("JPEG", ".jpg")):
-        sec.fmt_var.set(fmt)
+        sec.fmt_combo.setCurrentText(fmt)
         _d, files = copies(photos[:1], "img-" + fmt)
         ok, states = run(sec, files)
         check(f"photo format {fmt}", ok and sec.files[0].endswith(ext) and Image.open(sec.files[0]).format == fmt, sec.files)
-    sec.fmt_var.set("PNG")
+    sec.fmt_combo.setCurrentText("PNG")
     png_sizes = {}
     for effort in ("fast", "balanced", "smallest"):
-        sec.effort_var.set(next(k for k, v in sec._effort_map.items() if v == effort))
+        sec.effort_combo.setCurrentText(next(k for k, v in sec._effort_map.items() if v == effort))
         _d, files = copies([png], "img-effort-" + effort)
         ok, _s = run(sec, files)
         png_sizes[effort] = os.path.getsize(sec.files[0]) if ok else 1 << 40
     if nx.HAS_OXIPNG:
         check("photo PNG: Balanced/Maximum smaller than Fast", png_sizes["balanced"] < png_sizes["fast"] and png_sizes["smallest"] <= png_sizes["balanced"] * 1.02, png_sizes)
-    sec.effort_var.set(next(k for k, v in sec._effort_map.items() if v == "balanced"))
-    sec.fmt_var.set("JPEG")
-    sec.img_preset_var.set(nx.t("custom_params"))
-    sec.max_var.set("800")
-    sec.q_var.set(70)
+    sec.effort_combo.setCurrentText(next(k for k, v in sec._effort_map.items() if v == "balanced"))
+    sec.fmt_combo.setCurrentText("JPEG")
+    sec.preset_combo.setCurrentText(nx.t("custom_params"))
+    sec.max_edit.setText("800")
+    sec.q_slider.setValue(70)
     _d, files = copies(photos[:1], "img-800")
     run(sec, files)
     check("photo custom longest side", max(Image.open(sec.files[0]).size) == 800, Image.open(sec.files[0]).size)
     for smart in (False, True):
-        sec.smart_var.set(smart)
+        sec.smart_toggle.setChecked(smart)
         _d, files = copies(photos[:1], f"img-smart{smart}")
         ok, states = run(sec, files)
         check(f"photo smart = {smart}", ok and states[sec.files[0]] == "done", states)
-    sec.max_var.set("1600")
+    sec.max_edit.setText("1600")
     _d, files = copies(photos[:1], "img-target")
-    sec.target_var.set("0.1")
+    sec.target_edit.setText("0.1")
     ok, states = run(sec, files)
     size = os.path.getsize(sec.files[0])
     check("photo target size met or reported", ok and (size <= 0.1 * 1048576 or states[sec.files[0]] == "warn"), (size, states))
-    sec.target_var.set("0")
+    sec.target_edit.setText("0")
     folder, files = copies(photos[:1], "img-keep")
-    sec.move_var.set(False)
+    sec.move_toggle.setChecked(False)
     run(sec, files)
     check("photo originals renamed when not moved", (folder / "_original_photo0.jpg").is_file(), os.listdir(folder))
-    sec.move_var.set(True)
-    sec.q_var.set(61)
-    sec.max_var.set("1500")
-    sec.fmt_var.set("WEBP")
-    sec.effort_var.set(next(k for k, v in sec._effort_map.items() if v == "smallest"))
-    sec.smart_var.set(False)
-    sec.rename_var.set("")  # keep the original name: an empty template is a choice
-    nx.save_settings(sec._collect())
+    sec.move_toggle.setChecked(True)
+    sec.q_slider.setValue(61)
+    sec.max_edit.setText("1500")
+    sec.fmt_combo.setCurrentText("WEBP")
+    sec.effort_combo.setCurrentText(next(k for k, v in sec._effort_map.items() if v == "smallest"))
+    sec.smart_toggle.setChecked(False)
+    sec.rename_edit.setText("")  # keep the original name: an empty template is a choice
+    nx.save_settings(sec.collect_settings())
     check("photo settings leave the PDF file name template alone", nx.load_settings().get("pdf_rename") == "{name}_p",
           nx.load_settings().get("pdf_rename"))
 
@@ -412,58 +394,58 @@ try:
     for label, (key, codec, crf, preset, height, audio) in sec.vid_presets.items():
         if key == "custom":
             continue
-        sec.vid_preset_var.set(label)
-        sec._on_vid_preset(label)
+        sec.preset_combo.setCurrentText(label)
+        sec._on_preset(label)
         _d, files = copies([clip], "vid-" + key)
         ok, states = run(sec, files)
         info = video_info(sec.files[0]) if os.path.isfile(sec.files[0]) else {}
         check(f"video profile {key}", ok and info.get("codec") == names[codec] and (not height or info["h"] <= height)
               and states[sec.files[0]] in ("done", "warn"), (states, info))
-    sec.vid_preset_var.set(nx.t("custom_params"))
+    sec.preset_combo.setCurrentText(nx.t("custom_params"))
     for codec, container, expect in (("H.264", "MP4", "h264"), ("H.265", "MKV", "hevc"), ("VP9", "WebM", "vp9"),
                                      ("AV1", "WebM", "av1"), ("H.264", "AVI", "h264"), ("H.265", "AVI", "h264"),
                                      ("H.264", "WebM", "vp9")):
-        sec.codec_var.set(codec)
-        sec.container_var.set(container)
+        sec.codec_combo.setCurrentText(codec)
+        sec.container_combo.setCurrentText(container)
         _d, files = copies([clip], f"vid-{codec}-{container}")
         ok, states = run(sec, files)
         info = video_info(sec.files[0]) if os.path.isfile(sec.files[0]) else {}
         check(f"video {codec} in {container}", ok and info.get("codec") == expect and sec.files[0].lower().endswith("." + container.lower()), (states, info))
-    sec.codec_var.set("H.264")
-    sec.container_var.set("MP4")
-    sec.height_var.set("360")
+    sec.codec_combo.setCurrentText("H.264")
+    sec.container_combo.setCurrentText("MP4")
+    sec.height_edit.setText("360")
     _d, files = copies([clip], "vid-360")
     run(sec, files)
     check("video max height", video_info(sec.files[0])["h"] == 360)
-    sec.height_var.set("0")
+    sec.height_edit.setText("0")
     for strip in (True, False):
-        sec.metadata_var.set(strip)
+        sec.metadata_toggle.setChecked(strip)
         _d, files = copies([clip], f"vid-meta{strip}")
         run(sec, files)
         check(f"video strip metadata = {strip}", video_info(sec.files[0])["title"] == (not strip))
-    sec.metadata_var.set(True)
-    sec.audio_var.set("0")
+    sec.metadata_toggle.setChecked(True)
+    sec.audio_edit.setText("0")
     _d, files = copies([clip], "vid-mute")
     ok, states = run(sec, files)
     check("video audio 0 kbps removes the sound", ok and video_info(sec.files[0])["audio"] is None, video_info(sec.files[0]))
-    sec.audio_var.set("128")
+    sec.audio_edit.setText("128")
     crf_sizes = {}
     for crf in (18, 38):
-        sec.crf_var.set(crf)
+        sec.crf_slider.setValue(crf)
         _d, files = copies([clip], f"vid-crf{crf}")
         run(sec, files)
         crf_sizes[crf] = os.path.getsize(sec.files[0])
     check("video CRF changes the size", crf_sizes[38] < crf_sizes[18], crf_sizes)
-    sec.crf_var.set(24)
-    sec.hw_var.set(True)
+    sec.crf_slider.setValue(24)
+    sec.hw_toggle.setChecked(True)
     _d, files = copies([clip], "vid-gpu")
     ok, states = run(sec, files)
     check("video GPU setting works with or without a GPU", ok and states[sec.files[0]] == "done", states)
-    sec.codec_var.set("H.265")
-    sec.crf_var.set(30)
-    sec.height_var.set("480")
-    sec.metadata_var.set(False)
-    nx.save_settings(sec._collect())
+    sec.codec_combo.setCurrentText("H.265")
+    sec.crf_slider.setValue(30)
+    sec.height_edit.setText("480")
+    sec.metadata_toggle.setChecked(False)
+    nx.save_settings(sec.collect_settings())
 
     # ------------------------------------------------------------ scanner (imported pages)
     sec = section("scan")
@@ -473,17 +455,16 @@ try:
         text_page(k).save(path, quality=90, dpi=(300, 300))
         page_files.append(str(path))
     out_folder = Path(tempfile.mkdtemp(prefix="scan-out-", dir=root))
-    sec.folder_var.set(str(out_folder))
+    sec.folder_edit.setText(str(out_folder))
     inv = {v: k for k, v in sec._scan_preset_map.items()}
     for compress, preset in ((False, "smart"), (True, "smart"), (True, "quality")):
-        sec.compress_var.set(compress)
-        sec._toggle_comp_ui()
-        sec.pdf_preset_var.set(inv[preset])
+        sec.compress_toggle.setChecked(compress)
+        sec.preset_combo.setCurrentText(inv[preset])
         sec._on_pdf_preset(inv[preset])
         before = set(os.listdir(out_folder))
         sec.add_paths(page_files)
-        pump(sec._cards_ready, 60)
-        sec._save_one_pdf()
+        pump(lambda: len(sec.grid.model().thumbs) >= len(sec.pages), 60)
+        sec.save_one_pdf()
         pump(lambda: not sec.is_running, 300)
         new = sorted(set(os.listdir(out_folder)) - before)
         filters = {i["filter"] for i in images_of(out_folder / new[0])} if new else set()
@@ -493,7 +474,7 @@ try:
             check("scanner Save PDF, Smart: text pages become 1-bit", filters == {"/CCITTFaxDecode"}, filters)
         elif preset == "quality":
             check("scanner Save PDF, Quality keeps grey levels", filters and "/CCITTFaxDecode" not in filters, filters)
-        sec._clear_pages()
+        sec.clear_pages()
     saved_file = nx.SETTINGS_FILE
     nx.SETTINGS_FILE = root / "absent.json"
     try:
@@ -519,33 +500,36 @@ try:
     check("restart run finished", restart.returncode == 0, restart.stdout[-800:] + restart.stderr[-800:])
 
     # ------------------------------------------------------------ themes and language
+    from nexus_ui.theme import THEME
     for theme in ("Light", "Dark", "System"):
         before = len(errors)
-        nx.ctk.set_appearance_mode(theme)
-        for name in ("pdf", "img", "vid", "scan", "hist"):
+        THEME.apply(app, theme)
+        for name in ("pdf", "img", "vid", "scan", "hist", "settings", "support"):
             section(name)
             pump(lambda: False, 0.2)
         check(f"theme {theme} redraws every section", len(errors) == before, errors[before:])
-    window = nx.SettingsWindow(app)
-    pump(lambda: False, 0.5)
+    page = section("settings")
     for sound in (True, False):
-        window.sound_var.set(sound)
-        window._on_sound()
+        page.sound_toggle.setChecked(sound)
+        pump(lambda: False, 0.1)
         check(f"sound setting saved = {sound}", nx.load_settings().get("sound") is sound)
-    window._on_lang("EN")
+    page.theme_seg.changed.emit("Dark")
+    pump(lambda: False, 0.3)
+    check("theme setting saved and applied", nx.load_settings().get("theme") == "Dark" and THEME.palette.dark)
+    page.lang_seg.changed.emit("en")
     pump(lambda: False, 1.0)
-    check("language switch to English", nx.LANG == "en" and nx.load_settings().get("lang") == "en")
-    window = nx.SettingsWindow(app)
-    pump(lambda: False, 0.5)
-    window._on_lang("RU")
+    check("language switch to English", nx.LANG == "en" and nx.load_settings().get("lang") == "en"
+          and section("pdf").title_label.text() == nx.t("pdf"))
+    section("settings").lang_seg.changed.emit("ru")
     pump(lambda: False, 1.0)
-    check("language switch back to Russian", nx.LANG == "ru")
-    check("settings kept across the language switch", app._sections and section("pdf").rename_var.get() == "{name}_p")
+    check("language switch back to Russian", nx.LANG == "ru" and section("settings").title_label.text() == nx.t("settings"))
+    check("settings kept across the language switch", section("pdf").rename_edit.text() == "{name}_p",
+          section("pdf").rename_edit.text())
 finally:
     try:
-        app.destroy()
-    except Exception:
-        pass
+        qh.close(app, window)
+    except Exception as error:
+        check("window closed", False, repr(error))
 
 check("no errors were caught and logged", not errors, errors[:10])
 shutil.rmtree(root, ignore_errors=True)

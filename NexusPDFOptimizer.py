@@ -23,6 +23,10 @@ from __future__ import annotations
 
 import os
 import sys
+# Run as a script the module is __main__; the window modules import it by
+# name, which must not load and run a second copy of this file.
+if __name__ == "__main__":
+    sys.modules.setdefault("NexusPDFOptimizer", sys.modules["__main__"])
 import io
 import json
 import time
@@ -8644,7 +8648,8 @@ class App(TkinterDnD.DnDWrapper, ctk.CTk):
 def main():
     ScanSessionStore.prepare()
     cleanup_stale_temp()
-    App().mainloop()
+    from nexus_ui.app import run
+    sys.exit(run(_CLI_PATHS))
 
 
 if __name__ == "__main__":

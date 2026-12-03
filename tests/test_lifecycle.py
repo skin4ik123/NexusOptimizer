@@ -1,4 +1,4 @@
-"""Exercise real Tk windows, asynchronous previews and normal-close cleanup."""
+"""Exercise the real Qt window, asynchronous previews and normal-close cleanup."""
 import argparse
 import os
 import subprocess
@@ -15,70 +15,59 @@ def scenario(name, root):
     (root / "temp").mkdir(parents=True, exist_ok=True)
     tempfile.tempdir = str(root / "temp")
     sys.argv = [sys.argv[0]]
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import qt_harness as qh
     import NexusPDFOptimizer as nx
     from PIL import Image, ImageDraw, ImageGrab
+    from PySide6.QtGui import QGuiApplication
     from nexus_support import AtomicOutput
-    from nexus_preview import ComparisonWindow
     import nexus_media
 
-    def pump(app, condition, timeout=25):
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            app.update()
-            if condition():
-                return True
-            time.sleep(0.01)
-        return False
-
-    def close(app):
-        closed = threading.Event()
-        destroy = app.destroy
-        def finish():
-            destroy()
-            closed.set()
-        app.destroy = finish
-        app._on_close()
-        assert pump(app, closed.is_set), "Normal close did not finish"
+    def close(app, window):
+        qh.close(app, window)
         assert not nx.ScanSessionStore.DIR.exists(), "Scan session remained"
         assert not nx.TEMP_DIR.exists(), "Temporary output remained"
         assert not nx.HISTORY_FILE.exists(), "Session history remained"
 
-    def screenshot(app, label):
+    def screenshot(app, widget, label):
         folder = os.environ.get("NEXUS_VERIFY_SCREENSHOTS")
-        if folder and os.name == "nt":
-            assert pump(app, lambda: app.winfo_ismapped() and app.winfo_width() >= 400), "Screenshot window is not visible"
-            app.lift()
-            app.update()
-            app.update_idletasks()
-            target = Path(folder)
-            target.mkdir(parents=True, exist_ok=True)
-            ImageGrab.grab(bbox=(app.winfo_rootx(), app.winfo_rooty(),
-                                app.winfo_rootx() + app.winfo_width(),
-                                app.winfo_rooty() + app.winfo_height())).save(target / (label + ".png"))
+        if not folder:
+            return
+        target = Path(folder)
+        target.mkdir(parents=True, exist_ok=True)
+        widget.raise_()
+        widget.activateWindow()
+        qh.pump(app, timeout=0.6)
+        if os.name == "nt":
+            frame = widget.frameGeometry()
+            ratio = widget.devicePixelRatioF()
+            ImageGrab.grab(bbox=(int(frame.left() * ratio), int(frame.top() * ratio),
+                                 int(frame.right() * ratio), int(frame.bottom() * ratio))).save(target / (label + ".png"))
+        else:
+            widget.grab().save(str(target / (label + ".png")))
 
-    def visible_controls(window, control=None):
-        assert pump(window, lambda: window.winfo_ismapped() and window.winfo_width() >= 400)
-        left, top, right, bottom = nx._window_workarea(window)
-        x, y = window.winfo_rootx(), window.winfo_rooty()
-        assert left <= x and top <= y, (x, y, left, top)
-        assert x + window.winfo_width() <= right, "Window extends beyond monitor"
-        assert y + window.winfo_height() <= bottom, "Window is covered by the taskbar"
+    def visible_controls(app, window, control=None):
+        assert qh.pump(app, lambda: window.isVisible() and window.width() >= 400)
+        screen = window.screen() or QGuiApplication.primaryScreen()
+        area = screen.availableGeometry()
+        frame = window.frameGeometry()
+        assert area.contains(frame.topLeft()), (frame, area)
+        assert frame.right() <= area.right() + 1, "Window extends beyond monitor"
+        assert frame.bottom() <= area.bottom() + 1, "Window is covered by the taskbar"
         if control is not None:
-            assert control.winfo_ismapped(), "Action control is hidden"
-            assert control.winfo_rooty() + control.winfo_height() <= min(bottom, y + window.winfo_height()), "Action control is clipped"
+            assert control.isVisible(), "Action control is hidden"
+            bottom = control.mapTo(window, control.rect().bottomLeft()).y()
+            assert bottom <= window.height(), "Action control is clipped"
 
     nx.ScanSessionStore.prepare()
     if name == "reopen":
         assert nx.ScanSessionStore.load() == []
-        app = nx.App()
-        app.show("pdf")
-        assert app.current.files == []
-        app.show("img")
-        assert app.current.files == []
-        app.show("scan")
-        assert app.current.pages == []
-        close(app)
+        app, window = qh.start(nx)
+        assert qh.section(app, window, "pdf").files == []
+        assert qh.section(app, window, "img").files == []
+        assert qh.section(app, window, "scan").pages == []
+        close(app, window)
         return
 
     image = Image.effect_noise((800, 1100), 45).convert("RGB")
@@ -102,9 +91,8 @@ def scenario(name, root):
         settings = nx.load_settings()
         settings["window_geo"] = {"main": "1400x1000+900+600"}
         nx.save_settings(settings)
-    app = nx.App()
-    app.show("img")
-    section = app.current
+    app, window = qh.start(nx)
+    section = qh.section(app, window, "img")
     section.add_paths([str(source)])
 
     if name == "busy-close":
@@ -113,6 +101,7 @@ def scenario(name, root):
         entered = threading.Event()
         original = nexus_media._image_ok
         results = []
+
         def delayed_validation(path, size):
             entered.set()
             assert nx.stop_flag.wait(10), "Close never cancelled the worker"
@@ -120,8 +109,8 @@ def scenario(name, root):
             return original(path, size)
         nexus_media._image_ok = delayed_validation
         section._start_task(lambda: results.append(nx.process_image(str(source), str(output), 65, 0, "JPEG", False)))
-        assert pump(app, entered.is_set), "Real image processing did not reach validation"
-        close(app)
+        assert qh.pump(app, entered.is_set), "Real image processing did not reach validation"
+        close(app, window)
         assert results and results[0][2] == "stopped", results
         assert output.read_bytes() == b"existing result must survive cancellation"
         assert source.read_bytes() == source_bytes
@@ -132,63 +121,67 @@ def scenario(name, root):
     assert nx.images_to_pdf([str(source), str(source)], str(pdf))[0]
     pdf_bytes = pdf.read_bytes()
     if name == "comparison":
-        app.show("pdf")
-        section = app.current
-        window = ComparisonWindow(section, nx, "pdf", {
-            "input": str(pdf), "preset": "custom", "dpi": 130,
-            "quality": 55, "gray": False, "target_bytes": len(pdf_bytes) // 2})
-        assert pump(app, lambda: window.images is not None, 60), window.status.cget("text")
-        assert len(window.images) == 2 and window.page_menu.cget("values") == ["1", "2"]
-        window.images = None
-        window._load(1)
-        assert pump(app, lambda: window.images is not None, 60), window.status.cget("text")
-        assert window.page.get() == "2"
-        visible_controls(window, window.page_menu)
-        screenshot(window, "comparison")
-        window._close()
-        app.show("scan")
-        section = app.current
-        section._page_sel = {str(scan)}
-        assert pump(app, lambda: str(scan) in section._thumb_cache)
+        from nexus_ui.dialogs import ComparisonDialog
+        section = qh.section(app, window, "pdf")
+        dialog = ComparisonDialog(section, "pdf", {"input": str(pdf), "preset": "custom", "dpi": 130, "quality": 55,
+                                                   "gray": False, "target_bytes": len(pdf_bytes) // 2})
+        dialog.show()
+        assert qh.pump(app, lambda: dialog.images is not None, 60), dialog.status.text()
+        assert len(dialog.images) == 2
+        assert [dialog.page_combo.itemText(i) for i in range(dialog.page_combo.count())] == ["1", "2"]
+        dialog.images = None
+        dialog._load(1)
+        assert qh.pump(app, lambda: dialog.images is not None, 60), dialog.status.text()
+        assert dialog.page_combo.currentText() == "2"
+        visible_controls(app, dialog, dialog.page_combo)
+        screenshot(app, dialog, "comparison")
+        dialog.close()
+        section = qh.section(app, window, "scan")
+        assert qh.pump(app, lambda: str(scan) in section.grid.model().thumbs)
+        section.select_pages([str(scan)])
         scan_bytes = scan.read_bytes()
         for angle in (90, 180, 270, 0):
-            section._rotate_selected(90)
-            assert pump(app, lambda: not section._edit_busy and str(scan) in section._thumb_cache)
+            section.grid.model().thumbs.pop(str(scan), None)
+            section.rotate_selected(90)
+            assert qh.pump(app, lambda: not section._edit_busy and str(scan) in section.grid.model().thumbs)
             assert nx.ScanSessionStore.rotation(str(scan)) == angle
-            label = section._page_cards[str(scan)]["img"]
-            assert str(label._label.cget("image")) in app.tk.call("image", "names"), "Rotation left a deleted Tk image"
+            assert section.selected_pages() == [str(scan)], "Selection kept across rotation"
         assert scan.read_bytes() == scan_bytes
-        section._remove_pages()
+        section.remove_pages()
         assert nx.ScanSessionStore.recovery()[0]["path"] == str(scan)
-        section._show_recovery()
-        assert pump(app, lambda: section._recovery_window is not None)
-        screenshot(section._recovery_window, "recovery")
+        section.show_recovery()
+        assert qh.pump(app, lambda: section._recovery_window is not None and section._recovery_window.rows)
+        screenshot(app, section._recovery_window, "recovery")
+        section._recovery_window.close()
         restored = nx.ScanSessionStore.restore([str(scan)])
         assert restored == [str(scan)] and not nx.ScanSessionStore.recovery()
-        close(app)
+        close(app, window)
         assert source.read_bytes() == source_bytes and pdf.read_bytes() == pdf_bytes
         return
 
-    section.effort_var.set(nx.t("effort_fast"))
-    section.target_var.set("0,5")
-    app.show("pdf")
-    app.current.add_paths([str(pdf)])
-    app.current.target_var.set("5")
-    visible_controls(app, app.current.btn)
-    screenshot(app, "pdf")
-    app.show("img")
-    assert app.current is section and app.current.files == [str(source)]
-    visible_controls(app, section.btn)
-    screenshot(app, "photos")
-    app.show("vid")
-    app.current.metadata_var.set(False)
-    visible_controls(app, app.current.btn)
-    screenshot(app, "video")
-    app.show("scan")
-    assert app.current.pages == [str(scan)]
-    visible_controls(app, app.current.scan_btn)
-    screenshot(app, "scanner")
+    section.effort_combo.setCurrentText(nx.t("effort_fast"))
+    section.target_edit.setText("0,5")
+    pdf_section = qh.section(app, window, "pdf")
+    pdf_section.add_paths([str(pdf)])
+    pdf_section.target_edit.setText("5")
+    visible_controls(app, window, pdf_section.btn_start)
+    screenshot(app, window, "pdf")
+    assert qh.section(app, window, "img") is section and section.files == [str(source)]
+    visible_controls(app, window, section.btn_start)
+    screenshot(app, window, "photos")
+    video = qh.section(app, window, "vid")
+    video.metadata_toggle.setChecked(False)
+    visible_controls(app, window, video.btn_start)
+    screenshot(app, window, "video")
+    scanner = qh.section(app, window, "scan")
+    assert scanner.pages == [str(scan)]
+    visible_controls(app, window, scanner.scan_btn)
+    screenshot(app, window, "scanner")
     nx.add_history({"mode": "Image", "count": 1, "saved_mb": 1, "folder": str(root)})
+    qh.section(app, window, "hist")
+    screenshot(app, window, "history")
+    qh.section(app, window, "settings")
+    screenshot(app, window, "settings")
     nx.TEMP_DIR.mkdir(parents=True, exist_ok=True)
     scratch = nx.TEMP_DIR / "scratch.png"
     image.save(scratch)
@@ -196,13 +189,14 @@ def scenario(name, root):
     candidate = AtomicOutput(root / "unfinished.pdf", nx.TEMP_DIR)
     candidate.__enter__()
     Path(candidate.path).write_bytes(b"incomplete")
-    close(app)
+    close(app, window)
     assert not Path(candidate.path).exists(), "A candidate on the destination volume remained"
     assert not (root / "unfinished.pdf").exists()
     assert source.read_bytes() == source_bytes and pdf.read_bytes() == pdf_bytes
     settings = nx.load_settings()
-    assert settings["img_effort"] == "fast" and settings["pdf_target_mb"] == "5"
+    assert settings["img_effort"] == "fast" and settings["pdf_target_mb"] == "5", settings
     assert settings["vid_strip_metadata"] is False
+    assert "main" in settings.get("window_geo", {}), "Window position is remembered"
 
 
 if __name__ == "__main__":

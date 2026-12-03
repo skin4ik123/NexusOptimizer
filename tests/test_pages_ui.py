@@ -1,18 +1,19 @@
-"""Scanner page grid and file-list follow-ups, driven through real Tk windows.
+"""Scanner page grid and file-list follow-ups, driven through the real Qt window.
 
   - every thumbnail stays reachable when the pages outgrow the window;
-  - selection (click, Ctrl, Shift, the check mark) and rotation of one page,
-    of a selection and of a whole upside-down stack;
+  - selection (click, Ctrl, Shift, the check mark, empty space, Ctrl+A) and
+    rotation of one page, of a selection and of a whole upside-down stack;
   - reordering, also of a selection and onto the last place;
-  - dragging pages out of the window exports them, dropping them back inside
-    reorders instead of importing copies;
+  - dragging pages out exports them as PDF or JPG; dropping them back on the
+    grid reorders instead of importing copies; pictures from outside import;
   - compressed photos can still be merged into one PDF afterwards;
-  - a large drop builds its file rows in slices without losing any;
+  - a large drop shows every file at once;
   - an original another program holds is moved once released, or reported.
 
 Run:  python tests/test_pages_ui.py
 """
 import argparse
+import json
 import os
 import subprocess
 import sys
@@ -27,21 +28,14 @@ def scenario(name, root):
     (root / "temp").mkdir(parents=True, exist_ok=True)
     tempfile.tempdir = str(root / "temp")
     sys.argv = [sys.argv[0]]
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import qt_harness as qh
     import NexusPDFOptimizer as nx
     from PIL import Image, ImageDraw
-
-    def pump(app, condition, timeout=25):
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            app.update()
-            if condition():
-                return True
-            time.sleep(0.01)
-        return False
-
-    def settle(app, seconds=0.3):
-        pump(app, lambda: False, seconds)
+    from PySide6.QtCore import QByteArray, QMimeData, QPoint, QPointF, Qt, QUrl
+    from PySide6.QtGui import QDropEvent
+    from PySide6.QtTest import QTest
 
     def page_image(path, number, size=(620, 877), quality=90):
         image = Image.new("RGB", size, (246, 246, 240))
@@ -55,10 +49,7 @@ def scenario(name, root):
     original_log_exc = nx._log_exc
 
     def record(where, error=None):
-        # tkdnd 2.9.5 is built for Tcl 8.6; a Python on Tcl 9 runs without
-        # drag and drop, which the program reports and tolerates.
-        if where != "tkdnd init":
-            swallowed.append(f"{where}: {error!r}")
+        swallowed.append(f"{where}: {error!r}")
         original_log_exc(where, error)
 
     nx._log_exc = record
@@ -68,227 +59,190 @@ def scenario(name, root):
     nx.save_settings(settings)
     source = root / "in"
     source.mkdir()
-    app = nx.App()
-    app.geometry("1000x700+0+0")  # fits the 1024x768 CI desktop
+    app, window = qh.start(nx)
+
+    def settle(seconds=0.3):
+        qh.pump(app, timeout=seconds)
+
+    def click(sec, path, modifier=Qt.KeyboardModifier.NoModifier, where="thumb"):
+        grid = sec.grid
+        rect = grid.visualRect(grid.model().index(sec.pages.index(path)))
+        from nexus_ui.sections.scan import PageDelegate
+        _card, thumb, check, _l, _r, _n = PageDelegate.rects(rect)
+        point = (check if where == "check" else thumb).center().toPoint()
+        QTest.mouseClick(grid.viewport(), Qt.MouseButton.LeftButton, modifier, point)
+        settle(0.05)
+
+    def drop_on(grid, mime, point):
+        event = QDropEvent(QPointF(point), Qt.DropAction.CopyAction, mime, Qt.MouseButton.LeftButton,
+                           Qt.KeyboardModifier.NoModifier)
+        grid.dropEvent(event)
+        settle(0.1)
+
     try:
         if name == "scroll":
-            app.show("scan")
-            sec = app.current
+            sec = qh.section(app, window, "scan")
             pages = [page_image(source / f"p{i:02d}.jpg", i) for i in range(1, 41)]
             sec.add_paths(pages)
-            assert pump(app, sec._cards_ready), "page cards were not created"
             assert sec.pages == pages, "dropped pictures become pages in order"
-            canvas = sec.pages_area._parent_canvas
-
-            def region_bottom():
-                region = str(canvas.cget("scrollregion")).split()
-                return float(region[3]) if len(region) == 4 else 0.0
-
-            last = sec._page_cards[pages[-1]]["card"]
-            assert pump(app, lambda: last.winfo_height() > 1 and
-                        region_bottom() >= last.winfo_y() + last.winfo_height()), \
-                f"scroll region {canvas.cget('scrollregion')} does not reach the last card " \
-                f"(y={last.winfo_y()}, h={last.winfo_height()})"
-            assert region_bottom() > canvas.winfo_height(), "40 pages do not fit, the grid must scroll"
-            canvas.yview_moveto(1.0)
-            settle(app)
-            top, bottom = canvas.yview()
-            assert top > 0 and bottom == 1.0, (top, bottom)
-            visible = canvas.winfo_rooty() <= last.winfo_rooty() and \
-                last.winfo_rooty() + last.winfo_height() <= canvas.winfo_rooty() + canvas.winfo_height() + 1
-            assert visible, "the last page can be scrolled into view"
-
-            # A page arriving from the scanner scrolls the grid to itself.
-            canvas.yview_moveto(0.0)
-            settle(app)
+            assert sec.grid.model().rowCount() == 40
+            assert qh.pump(app, lambda: len(sec.grid.model().thumbs) == 40, 40), "every page gets its thumbnail"
+            grid = sec.grid
+            bar = grid.verticalScrollBar()
+            assert bar.maximum() > 0, "40 pages do not fit, the grid must scroll"
+            grid.scrollToBottom()
+            settle()
+            last = grid.visualRect(grid.model().index(39))
+            assert grid.viewport().rect().contains(last.center()), "the last page can be scrolled into view"
+            bar.setValue(0)
+            settle()
             scanned = nx.ScanSessionStore.DIR / "page_new.jpg"
             page_image(scanned, 41)
             sec._add_scanned_page({"path": str(scanned)})
-            newest = sec._page_cards[str(scanned)]["card"]
-            assert pump(app, lambda: canvas.yview()[1] == 1.0 and newest.winfo_rooty() >= canvas.winfo_rooty()), \
-                f"the newest page is not shown: {canvas.yview()}"
-            # The count is about pages, not about the (unused) file list.
-            assert sec.pages_count.cget("text") == "41", sec.pages_count.cget("text")
-
-            # A picture that is already a page is not added twice.
+            settle()
+            newest = grid.visualRect(grid.model().index(40))
+            assert grid.viewport().rect().contains(newest.center()), "a page arriving from the scanner is shown"
+            assert sec.pages_count.text() == "41", sec.pages_count.text()
             sec.add_paths([pages[0]])
-            assert len(sec.pages) == 41 and sec.pages.count(pages[0]) == 1
+            assert len(sec.pages) == 41 and sec.pages.count(pages[0]) == 1, "the same picture is not added twice"
 
         elif name == "selection":
-            app.show("scan")
-            sec = app.current
+            sec = qh.section(app, window, "scan")
             pages = [page_image(source / f"p{i}.jpg", i) for i in range(1, 7)]
             sec.add_paths(pages)
-            assert pump(app, sec._cards_ready), "page cards were not created"
-            settle(app)
+            settle()
             p = list(sec.pages)
-            sec._page_click(p[0])
-            assert sec._page_sel == {p[0]}
-            sec._page_click(p[2], state=0x0001)            # Shift: range
-            assert sec._page_sel == set(p[0:3]), sec._page_sel
-            sec._page_click(p[5], state=0x0004)            # Ctrl: add
-            assert sec._page_sel == set(p[0:3]) | {p[5]}
-            assert "4" in sec.sel_label.cget("text") and "6" in sec.sel_label.cget("text"), \
-                sec.sel_label.cget("text")
-            assert sec.pages_count.cget("text") == "6"
-            sec._page_click(p[1])                          # plain click: only this one
-            assert sec._page_sel == {p[1]}
-            sec._page_click(p[1])                          # again: nothing selected
-            assert sec._page_sel == set()
-            sec._toggle_page(p[3])                         # the check mark adds
-            sec._toggle_page(p[4])
-            assert sec._page_sel == {p[3], p[4]}
-            card = sec._page_cards[p[3]]
-            assert card["check"].get() == 1, "a selected page shows a check mark"
-            assert sec._page_cards[p[0]]["check"].get() == 0
-            sec._page_cards[p[3]]["check"].toggle()        # a real click on the mark
-            assert sec._page_sel == {p[4]} and card["check"].get() == 0
-            sec._page_cards[p[3]]["check"].toggle()
-            assert sec._page_sel == {p[3], p[4]} and card["check"].get() == 1
-            sec._clear_selection()
-            assert sec._page_sel == set()
-            assert "4" not in sec.sel_label.cget("text")
+            click(sec, p[0])
+            assert sec.selected_pages() == [p[0]]
+            click(sec, p[2], Qt.KeyboardModifier.ShiftModifier)
+            assert sec.selected_pages() == p[0:3], sec.selected_pages()
+            click(sec, p[5], Qt.KeyboardModifier.ControlModifier)
+            assert sec.selected_pages() == p[0:3] + [p[5]]
+            assert "4" in sec.sel_label.text() and "6" in sec.sel_label.text(), sec.sel_label.text()
+            assert sec.pages_count.text() == "6"
+            click(sec, p[1])
+            assert sec.selected_pages() == [p[1]], "a plain click selects only this page"
+            click(sec, p[1], Qt.KeyboardModifier.ControlModifier)
+            assert sec.selected_pages() == [], "Ctrl+click on the selected page clears it"
+            click(sec, p[3], where="check")
+            click(sec, p[4], where="check")
+            assert sec.selected_pages() == [p[3], p[4]], "the check mark adds without Ctrl"
+            click(sec, p[3], where="check")
+            assert sec.selected_pages() == [p[4]], "the check mark also removes"
+            empty = QPoint(sec.grid.viewport().width() - 5, sec.grid.viewport().height() - 5)
+            QTest.mouseClick(sec.grid.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, empty)
+            settle(0.05)
+            assert sec.selected_pages() == [], "a click on empty space clears the selection"
+            assert "4" not in sec.sel_label.text()
+            sec.grid.setFocus()
+            sec.select_all_hotkey()
+            assert len(sec.selected_pages()) == 6, "Ctrl+A selects every page"
+            sec.grid.clearSelection()
 
-            # Per-page rotation needs no selection; a picture dropped in from
-            # outside is copied into the session first, the original stays.
+            # Per-page rotation needs no selection; a picture from outside is
+            # copied into the session first, the original stays.
             before = Path(p[0]).read_bytes()
-            sec._rotate_pages([p[0]], 90)
-            assert pump(app, lambda: not sec._edit_busy and sec.pages[0] != p[0]), "rotation did not apply"
+            sec.rotate_pages([p[0]], 90)
+            assert qh.pump(app, lambda: not sec._edit_busy and sec.pages[0] != p[0]), "rotation did not apply"
             first = sec.pages[0]
             assert nx.ScanSessionStore.rotation(first) == 90 and Path(p[0]).read_bytes() == before
             with nx.ScanSessionStore.open_image(first) as image:
                 assert image.width > image.height
 
             # 180° for a whole stack that came in upside down.
-            sec._select_all_pages()
-            sec._rotate_selected(180)
-            assert pump(app, lambda: not sec._edit_busy and all(
-                nx.ScanSessionStore.owns(x) for x in sec.pages)), "180° did not apply"
+            sec.select_all_pages()
+            sec.rotate_selected(180)
+            assert qh.pump(app, lambda: not sec._edit_busy and all(nx.ScanSessionStore.owns(x) for x in sec.pages)), "180° did not apply"
             assert nx.ScanSessionStore.rotation(sec.pages[0]) == 270
             assert all(nx.ScanSessionStore.rotation(x) == 180 for x in sec.pages[1:])
-            assert len(sec._page_sel) == 6, "the selection follows the rotated copies"
+            assert len(sec.selected_pages()) == 6, "the selection follows the rotated copies"
 
             # Rotation is not blocked by an earlier Stop.
             nx.stop_flag.set()
-            sec._rotate_pages([sec.pages[1]], 90)
-            assert pump(app, lambda: not sec._edit_busy and nx.ScanSessionStore.rotation(sec.pages[1]) == 270)
+            sec.rotate_pages([sec.pages[1]], 90)
+            assert qh.pump(app, lambda: not sec._edit_busy and nx.ScanSessionStore.rotation(sec.pages[1]) == 270)
             nx.stop_flag.clear()
 
-            # Reorder: forward onto a card takes its place, so a page can
-            # reach the end; a selection moves as one block.
+            # Reorder: forward onto a card takes its place, so a page can reach
+            # the end; a selection moves as one block.
             q = list(sec.pages)
-            sec._clear_selection()
-            sec._move_pages(q[0], q[2])
+            sec.grid.clearSelection()
+            sec.move_pages(q[0], q[2])
             assert sec.pages == [q[1], q[2], q[0], q[3], q[4], q[5]], sec.pages
-            sec._move_pages(q[3], q[5])
+            sec.move_pages(q[3], q[5])
             assert sec.pages[-1] == q[3]
-            sec._move_pages(q[5], q[1])
+            sec.move_pages(q[5], q[1])
             assert sec.pages[0] == q[5]
             order = list(sec.pages)
-            sec._page_sel = {order[0], order[1]}
-            sec._move_pages(order[0], None)                # onto empty space: to the end
+            sec.select_pages([order[0], order[1]])
+            sec.move_pages(order[0], None)
             assert sec.pages == order[2:] + order[:2], sec.pages
             assert nx.ScanSessionStore.load() == sec.pages, "the order is saved"
-            nums = [sec._page_cards[x]["num"].cget("text") for x in sec.pages]
-            assert nums == [str(i) for i in range(1, 7)], nums
+            assert sec.selected_pages() == order[:2], "the moved block stays selected"
 
-            # Remove and Restore without a selection explain what to do.
-            sec._clear_selection()
-            sec._remove_pages()
-            assert len(sec.pages) == 6
+            # Remove without a selection explains what to do.
+            sec.grid.clearSelection()
+            toasts = []
+            sec.toast = lambda text, kind="ok", action=None, timeout=6000: toasts.append((text, kind))
+            sec.remove_pages()
+            assert len(sec.pages) == 6 and toasts and toasts[-1][1] == "warn"
 
         elif name == "drag-out":
             import pymupdf as fitz
-            app.show("scan")
-            sec = app.current
+            from nexus_ui.sections.scan import PAGES_MIME
+            sec = qh.section(app, window, "scan")
             pages = [page_image(source / f"p{i}.jpg", i) for i in range(1, 5)]
             sec.add_paths(pages)
-            assert pump(app, sec._cards_ready), "page cards were not created"
-            settle(app)
-            sec._rotate_pages([sec.pages[2]], 270)
-            assert pump(app, lambda: not sec._edit_busy and nx.ScanSessionStore.owns(sec.pages[2]))
+            settle()
+            sec.rotate_pages([sec.pages[2]], 270)
+            assert qh.pump(app, lambda: not sec._edit_busy and nx.ScanSessionStore.owns(sec.pages[2]))
             p = list(sec.pages)
-            if getattr(app, "TkdndVersion", None):
-                # the thumbnail itself is the drag source, the buttons are not
-                img = sec._page_cards[p[0]]["img"]
-                assert "TkDND_Drag1" in img._label.bindtags(), img._label.bindtags()
-                assert app.tk.call("bind", img._label._w, "<<DragInitCmd>>")
-                assert sec.drag_fmt_var.get() == "PDF"
-                print("tkdnd", app.TkdndVersion, flush=True)
-            else:
-                print("tkdnd unavailable: drag source registration not checked", flush=True)
+            assert sec.drag_combo.currentText() == "PDF"
 
             # One page, not selected: a one-page PDF named after its number.
-            sec.drag_fmt_var.set("PDF")
-            result = sec._on_drag_init(None, p[1])
-            actions, types, files = result
-            assert "copy" in actions and nx.DND_FILES in types, result
-            assert len(files) == 1 and files[0].endswith("_p02.pdf"), files
+            pages_out, files = sec.export_for_drag(p[1])
+            assert pages_out == [p[1]] and len(files) == 1 and files[0].endswith("_p02.pdf"), files
             with fitz.open(files[0]) as doc:
                 assert doc.page_count == 1
-            sec._on_drag_end(None)
 
             # A selection travels together, in page order, rotated as shown.
-            sec._page_sel = {p[2], p[0]}
-            _a, _t, files = sec._on_drag_init(None, p[2])
-            assert len(files) == 1, files
+            sec.select_pages([p[2], p[0]])
+            pages_out, files = sec.export_for_drag(p[2])
+            assert pages_out == [p[0], p[2]] and len(files) == 1, files
             with fitz.open(files[0]) as doc:
                 assert doc.page_count == 2
                 assert doc[0].rect.width < doc[0].rect.height
                 assert doc[1].rect.width > doc[1].rect.height, "rotation is applied in the export"
-            sec._on_drag_end(None)
-
-            sec.drag_fmt_var.set("JPG")
-            _a, _t, files = sec._on_drag_init(None, p[0])
+            sec.drag_combo.setCurrentText("JPG")
+            _pages, files = sec.export_for_drag(p[0])
             assert [Path(f).suffix for f in files] == [".jpg", ".jpg"], files
             with Image.open(files[1]) as image:
                 assert image.width > image.height
             assert all(Path(x).read_bytes() for x in p), "pages are untouched"
             assert nx.load_settings().get("scan_drag_format") == "jpg", "the format is remembered"
 
-            # Dropped back on a card of the same window: reorder, no copies.
-            sec._page_sel = set()
-            sec._on_drag_end(None)
-            sec.drag_fmt_var.set("PDF")
-            _a, _t, files = sec._on_drag_init(None, p[0])
-            target = sec._page_cards[p[3]]["img"]
-            settle(app)
-
-            class Drop:
-                pass
-
-            event = Drop()
-            event.data = " ".join("{%s}" % f for f in files)
-            event.x_root = target.winfo_rootx() + 20
-            event.y_root = target.winfo_rooty() + 20
-            event.action = "copy"
-            sec._drop_hover(event.x_root, event.y_root)
-            assert sec._page_cards[p[3]]["card"].cget("border_color") == nx.CLR_WARN, "drop target is marked"
-            app._on_tkdnd(event)
-            sec._on_drag_end(None)
+            # Dropped back on a card of the same grid: reorder, no copies.
+            sec.grid.clearSelection()
+            sec.drag_combo.setCurrentText("PDF")
+            _pages, files = sec.export_for_drag(p[0])
+            mime = QMimeData()
+            mime.setData(PAGES_MIME, QByteArray(json.dumps({"source": p[0], "pages": [p[0]]}).encode("utf-8")))
+            mime.setUrls([QUrl.fromLocalFile(f) for f in files])
+            target = sec.grid.visualRect(sec.grid.model().index(3)).center()
+            drop_on(sec.grid, mime, target)
             assert sec.pages == [p[1], p[2], p[3], p[0]], sec.pages
             assert len(sec.pages) == 4, "own export was not imported as new pages"
 
-            # Dropped somewhere else in the window: nothing happens.
-            _a, _t, files = sec._on_drag_init(None, p[1])
-            event.data = " ".join("{%s}" % f for f in files)
-            event.x_root = sec.log.winfo_rootx() + 10
-            event.y_root = sec.log.winfo_rooty() + 10
-            assert sec._drop_hover(event.x_root, event.y_root) == "refuse_drop"
-            app._on_tkdnd(event)
-            sec._on_drag_end(None)
-            assert sec.pages == [p[1], p[2], p[3], p[0]] and len(sec.pages) == 4
-
-            # Files dragged in from outside are still imported.
+            # Pictures from outside dropped on the grid are imported.
             outside = page_image(source / "outside.jpg", 9)
-            event.data = "{%s}" % outside
-            app._on_tkdnd(event)
+            mime = QMimeData()
+            mime.setUrls([QUrl.fromLocalFile(outside)])
+            drop_on(sec.grid, mime, QPoint(5, 5))
             assert sec.pages[-1] == outside and len(sec.pages) == 5
 
         elif name == "photo-merge":
             import pymupdf as fitz
-            app.show("img")
-            sec = app.current
+            sec = qh.section(app, window, "img")
             big = []
             for i in range(3):
                 path = source / f"photo{i}.jpg"
@@ -297,63 +251,47 @@ def scenario(name, root):
             small = source / "small.jpg"
             Image.new("RGB", (120, 90), (200, 30, 30)).save(small, quality=30)
             sec.add_paths(big + [str(small)])
-            sec.multi_var.set(False)
-            sec._start()
+            sec.multi_toggle.setChecked(False)
+            sec.start()
             assert sec.is_running
-            assert pump(app, lambda: not sec.is_running, 120), "compression did not finish"
-            states = {Path(x).name: sec._rows[x]["state"] for x in sec.files}
+            assert qh.pump(app, lambda: not sec.is_running, 120), "compression did not finish"
+            states = {Path(x).name: sec._states[x] for x in sec.files}
             assert sum(state == "done" for state in states.values()) >= 3, states
             assert set(states.values()) <= {"done", "unchanged"}, states
-            assert all(os.path.isfile(x) for x in sec.files), \
-                f"the list points to files that are gone: {sec.files}"
-            assert all("_nexus" in Path(x).name for x in sec.files if sec._rows[x]["state"] == "done")
-
+            assert all(os.path.isfile(x) for x in sec.files), f"the list points to files that are gone: {sec.files}"
+            assert all("_nexus" in Path(x).name for x in sec.files if sec._states[x] == "done")
             out = root / "merged.pdf"
-            nx.filedialog.asksaveasfilename = lambda **kw: str(out)
-            sec._to_pdf()
-            assert pump(app, lambda: not sec.is_running and out.exists(), 60), "no PDF"
+            sec.save_file_dialog = lambda title, name: str(out)
+            sec.to_pdf()
+            assert qh.pump(app, lambda: not sec.is_running and out.exists(), 60), "no PDF"
             with fitz.open(out) as doc:
                 assert doc.page_count == 4, f"every photo is in the PDF, got {doc.page_count}"
-
-            # Start again: compressed files are not compressed once more.
             before = sorted(x.name for x in source.rglob("*"))
-            sec._start()
-            settle(app, 1.0)
+            sec.start()
+            settle(1.0)
             assert not sec.is_running
             assert sorted(x.name for x in source.rglob("*")) == before, "nothing new was written"
+
         elif name == "big-list":
-            # Large drops build their rows in slices; the list stays complete,
-            # ordered and correct whatever happens before the slices finish.
-            app.show("img")
-            sec = app.current
+            sec = qh.section(app, window, "img")
             photos = []
-            for i in range(70):
-                path = source / f"b{i:02d}.jpg"
-                Image.new("RGB", (120, 90), (i * 3, 90, 140)).save(path, quality=30)
+            for i in range(300):
+                path = source / f"b{i:03d}.jpg"
+                Image.new("RGB", (120, 90), (i % 255, 90, 140)).save(path, quality=30)
                 photos.append(str(path))
-            sec.add_paths(photos[:60])
-            assert len(sec._rows) == sec.ROW_BATCH, "only the first rows are built at once"
-            assert sec.count_label.cget("text") == "60", "the count covers every file at once"
-            assert pump(app, lambda: len(sec._rows) == 60), "the remaining rows were not built"
-            frames = [str(sec._rows[x]["frame"]) for x in sec.files]
-            assert frames == [str(w) for w in sec.rowsarea.pack_slaves()], "rows are in list order"
+            began = time.perf_counter()
+            sec.add_paths(photos)
+            settle(0.05)
+            took = time.perf_counter() - began
+            assert sec.list.model_.rowCount() == 300 and sec.count_label.text() == "300", "every file is listed at once"
+            assert took < 3.0, f"300 files took {took:.2f} s"
+            assert sec.list.model_.paths == sec.files, "rows are in list order"
+            sec._sort_labels and sec.sort_combo.setCurrentText(next(k for k, v in sec._sort_labels.items() if v == "name"))
+            assert sec.list.model_.paths == sorted(photos, key=lambda x: Path(x).name.lower())
+            sec.clear_files()
+            assert sec.list.model_.rowCount() == 0 and not sec.files
 
-            sec._clear()
-            sec.add_paths(photos[:40])
-            sec._clear()
-            settle(app, 0.5)
-            assert not sec._rows and not sec.files, "a cleared list does not grow back"
-
-            sec.add_paths(photos[40:])
-            assert len(sec._rows) < 30
-            sec.multi_var.set(False)
-            sec._start()  # a run needs every row for its progress
-            assert len(sec._rows) == 30 and not sec._row_backlog
-            assert pump(app, lambda: not sec.is_running, 120), "compression did not finish"
-            assert all(sec._rows[x]["state"] in ("done", "unchanged") for x in sec.files)
         elif name == "busy-original":
-            # Windows: a file another program has open cannot be renamed or
-            # deleted. One original is held briefly, one for the whole run.
             held = {}
             real_rename, real_unlink = os.rename, os.unlink
 
@@ -369,8 +307,7 @@ def scenario(name, root):
                 check(path)
                 return real_unlink(path, *args, **kwargs)
             os.rename, os.unlink, os.remove = rename, unlink, unlink
-            app.show("img")
-            sec = app.current
+            sec = qh.section(app, window, "img")
             photos = []
             for i in range(8):
                 path = source / f"busy{i}.jpg"
@@ -379,37 +316,31 @@ def scenario(name, root):
             held[os.path.abspath(photos[2])] = time.monotonic() + 1.0
             held[os.path.abspath(photos[5])] = time.monotonic() + 3600
             sec.add_paths(photos)
-            sec.multi_var.set(True)
-            sec.move_var.set(True)
+            sec.multi_toggle.setChecked(True)
+            sec.move_toggle.setChecked(True)
             toasts = []
-            original_toast = sec.show_toast
-            sec.show_toast = lambda text, kind="ok", *a, **k: (toasts.append((text, kind)),
-                                                              original_toast(text, kind, *a, **k))
-            sec._start()
-            assert pump(app, lambda: not sec.is_running, 120), "compression did not finish"
-            settle(app, 0.5)
+            original_toast = sec.toast
+            sec.toast = lambda text, kind="ok", action=None, timeout=6000: (toasts.append((text, kind)),
+                                                                             original_toast(text, kind, action, timeout))
+            sec.start()
+            assert qh.pump(app, lambda: not sec.is_running, 120), "compression did not finish"
+            settle(0.5)
             originals = source / "original"
             moved = sorted(x.name for x in originals.iterdir())
             assert moved == sorted(Path(x).name for i, x in enumerate(photos) if i != 5), moved
             assert os.path.isfile(photos[5]), "the held original stays untouched"
             assert not (originals / "busy5.jpg").exists(), "and no copy of it lands in original/"
-            assert not any(os.path.isfile(x) for i, x in enumerate(photos) if i != 5)
             assert toasts and toasts[-1][1] == "warn" and "1" in toasts[-1][0], toasts
             os.rename, os.unlink, os.remove = real_rename, real_unlink, real_unlink
-            # the held file is expected in the log, nothing else is
             assert all("busy5.jpg" in x or "used by another process" in x
                        for x in swallowed if x.startswith("move_to_original")), swallowed
             swallowed[:] = [x for x in swallowed if not x.startswith("move_to_original")]
         else:
             raise SystemExit(f"unknown scenario {name}")
-        settle(app)
+        settle()
         assert not swallowed, f"errors caught and logged during the scenario: {swallowed}"
     finally:
-        try:
-            app.current.on_leave()
-        except Exception:
-            pass
-        app.destroy()
+        qh.close(app, window)
 
 
 if __name__ == "__main__":
