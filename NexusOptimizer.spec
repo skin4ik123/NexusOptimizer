@@ -6,11 +6,11 @@ from PyInstaller.utils.hooks import collect_all
 
 # No "twain" here: TWAIN is called through a first-party ctypes binding, so no
 # separate package is needed (see requirements.txt).
-hiddenimports = ["pymupdf", "darkdetect", "oxipng",
+hiddenimports = ["pymupdf", "oxipng", "nexus_ui.app", "nexus_ui.sections.files",
+                 "nexus_ui.sections.scan", "nexus_ui.sections.pages", "nexus_ui.dialogs",
                  "PIL.Image", "PIL.ImageOps", "PIL.ImageStat"]
 datas, binaries = [], []
-for pkg in ("customtkinter", "tkinterdnd2", "imageio_ffmpeg", "comtypes",
-            "pikepdf", "pillow_heif"):
+for pkg in ("imageio_ffmpeg", "comtypes", "pikepdf", "pillow_heif"):
     d, b, h = collect_all(pkg)
     datas += d
     binaries += b
@@ -32,9 +32,12 @@ a = Analysis(
     # pymupdf.layout / pymupdf4llm / onnxruntime: the AI text-layout stack
     # PyMuPDF 2 declares as dependencies; it is installed with --no-deps
     # (requirements-pymupdf.txt) and must never end up in the build.
+    # The window is Qt (PySide6): Tcl/Tk is not used any more.
     excludes=["numpy", "pandas", "scipy", "matplotlib", "onnxruntime",
               "pymupdf.layout", "pymupdf4llm", "pymupdf_layout",
-              "PyQt5", "PySide6", "IPython"],
+              "PyQt5", "PyQt6", "IPython", "tkinter", "_tkinter", "customtkinter",
+              "tkinterdnd2", "PySide6.QtWebEngineCore", "PySide6.QtQml", "PySide6.QtQuick",
+              "PySide6.QtNetwork", "PySide6.QtOpenGL", "PySide6.QtPdf"],
     noarchive=False,
 )
 
@@ -44,6 +47,10 @@ a = Analysis(
 # grew from 72 to 120 MB. PyMuPDF 1.x shipped no data files at all.
 _UNUSED_DATA = ("pymupdf/layout/", "pymupdf/mupdf-devel/", "pymupdf4llm/")
 a.datas = [d for d in a.datas if not d[0].replace("\\", "/").startswith(_UNUSED_DATA)]
+# Qt: widgets paint in software, so the software OpenGL renderer (20 MB) is
+# never loaded; Qt's own translations are not used (the program has its own).
+a.binaries = [b for b in a.binaries if os.path.basename(b[0]).lower() != "opengl32sw.dll"]
+a.datas = [d for d in a.datas if "/translations/" not in d[0].replace("\\", "/")]
 
 pyz = PYZ(a.pure)
 
@@ -70,7 +77,7 @@ exe = EXE(
 
 # 2) onedir build for the installer: dist/NexusOptimizer/. Nothing is unpacked
 # at startup, so the program opens in under a second. The modules (ffmpeg,
-# tkdnd, comtypes, HEIF) live in _internal next to the exe.
+# Qt, comtypes, HEIF) live in _internal next to the exe.
 exe_dir = EXE(
     pyz,
     a.scripts,

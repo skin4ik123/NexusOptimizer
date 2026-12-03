@@ -2,7 +2,7 @@
 """
 Tests for the pure functions of Nexus Optimizer (no GUI).
 Run:  python tests\test_core.py   or   python -m pytest tests
-Only customtkinter and pillow are needed; the module imports them.
+Only pillow (and PyMuPDF for the PDF checks) are needed; no window is opened.
 """
 import os
 import sys

@@ -14,7 +14,11 @@ Two bundled components decide the licence of the combined work:
 | PyMuPDF (MuPDF) | AGPL-3.0 or Artifex commercial | Forces AGPL-3.0 on the combined work unless a commercial licence is bought |
 | FFmpeg (`--enable-gpl --enable-version3`) | GPL-3.0 | Compatible with AGPL-3.0 |
 
-Everything else is permissive and imposes no further conditions.
+Qt and PySide6 (the window) are used under LGPL-3.0, which is compatible with
+AGPL-3.0: they are shipped as separate, unmodified dynamic libraries in the
+installation's `_internal` folder, so they can be replaced with another build
+of the same version. Everything else is permissive and imposes no further
+conditions.
 
 ## Components
 
@@ -27,10 +31,8 @@ Everything else is permissive and imposes no further conditions.
 | Pillow (with libtiff) | 13.0.0 | image decoding, scaling, saving; CCITT G4 for 1-bit scans | MIT-CMU (libtiff: libtiff licence) |
 | pillow-heif / libheif | 1.9.0 | HEIC/HEIF/AVIF photos | BSD-3-Clause (libheif: LGPL-3.0) |
 | pyoxipng / oxipng | 9.1.1 | lossless PNG re-optimisation | MIT |
-| CustomTkinter | 6.0.0 | interface widgets | CC0-1.0 |
-| tkinterdnd2 / tkdnd | 0.7.0 | drag and drop | MIT |
+| PySide6 / Qt | 6.12.1 | the window, drag and drop, Windows 11 look | LGPL-3.0 (Qt for Python) |
 | comtypes | 1.5.0 | Explorer shortcuts | MIT |
-| darkdetect | 0.8.0 | following the Windows theme | BSD-3-Clause |
 | lxml | 6.2.1 | XMP metadata (via pikepdf) | BSD-3-Clause |
 | Python | 3.13 | runtime | PSF-2.0 |
 
@@ -76,6 +78,10 @@ build configuration, is published by the build's author at
 <https://ffmpeg.org/download.html>.
 
 MuPDF source is published by Artifex Software at <https://mupdf.com/releases>.
+
+Qt source is published by The Qt Company at <https://download.qt.io/official_releases/qt/>
+and the PySide6 source at <https://code.qt.io/cgit/pyside/pyside-setup.git/> (tag 6.12.1);
+the LGPL-3.0 text is at <https://www.gnu.org/licenses/lgpl-3.0.html>.
 PyMuPDF source is at <https://github.com/pymupdf/PyMuPDF>.
 
 Nexus Optimizer's own source is at

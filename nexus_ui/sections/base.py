@@ -296,6 +296,13 @@ class FileSection(Page, SectionCore):
             core.save_settings(settings)
         self.apply_sort(self.sort_mode())
 
+    def select_all_hotkey(self):
+        focus = self.window().focusWidget()
+        if isinstance(focus, QLineEdit):
+            focus.selectAll()
+            return
+        self.list.selectAll()
+
     def _sync_selection(self, *_):
         self._selected = set(self.list.selected_paths())
 

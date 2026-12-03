@@ -122,11 +122,11 @@ def test_plain_scan_jpeg_keeps_bytes_dpi_and_white_background():
         photo((120, 180)).save(jpeg, quality=60, dpi=(300, 300), exif=exif)
         original = jpeg.read_bytes()
         exported = root / "exported.jpg"
-        assert nx.ScanSection._plain_jpg(str(jpeg), str(exported))
+        assert nx.plain_scan_jpeg(str(jpeg), str(exported))
         assert exported.read_bytes() == original and jpeg.read_bytes() == original
         png = root / "scan.png"
         photo((100, 140)).save(png, dpi=(300, 300))
-        assert nx.ScanSection._plain_jpg(str(png), str(exported))
+        assert nx.plain_scan_jpeg(str(png), str(exported))
         with Image.open(exported) as actual:
             assert round(actual.info["dpi"][0]) == 300
         pdf = root / "scan.pdf"
@@ -136,11 +136,11 @@ def test_plain_scan_jpeg_keeps_bytes_dpi_and_white_background():
             assert abs(document[0].rect.height - 33.6) < 0.1
         transparent = Image.new("RGBA", (100, 140), (0, 0, 0, 0))
         transparent.save(png, dpi=(300, 300))
-        assert nx.ScanSection._plain_jpg(str(png), str(exported))
+        assert nx.plain_scan_jpeg(str(png), str(exported))
         with Image.open(exported) as actual:
             assert min(actual.getpixel((20, 20))) >= 250
         nx.stop_flag.set()
-        assert not nx.ScanSection._plain_jpg(str(png), str(exported))
+        assert not nx.plain_scan_jpeg(str(png), str(exported))
         nx.stop_flag.clear()
 
 

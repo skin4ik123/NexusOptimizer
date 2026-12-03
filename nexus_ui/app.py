@@ -119,6 +119,7 @@ class MainWindow(QWidget, TaskHost):
         bind("Delete", lambda: self._call("remove_hotkey"))
         bind("Ctrl+O", lambda: self._call("add_dialog"))
         bind("Escape", self.cancel_current_task)
+        bind("Ctrl+A", lambda: self._call("select_all_hotkey"))
 
     def _call(self, name):
         section = self.current
@@ -274,6 +275,12 @@ class MainWindow(QWidget, TaskHost):
 
     def dispatch(self, paths):
         section = self.current
+        if section is None or not hasattr(section, "add_paths"):
+            # history, settings, support: the files go where they belong
+            best = classify_paths(paths)
+            if best:
+                self.show_section(best)
+                section = self.current
         if section is not None and hasattr(section, "add_paths"):
             try:
                 section.add_paths(paths)
@@ -451,6 +458,54 @@ class MainWindow(QWidget, TaskHost):
         threading.Thread(target=watch, daemon=True, name="ui-watch").start()
 
 
+class Splash(QWidget):
+    """Loading card shown while the window is built (mirrors make_splash.py)."""
+
+    def __init__(self):
+        super().__init__(None, Qt.WindowType.FramelessWindowHint | Qt.WindowType.SplashScreen
+                         | Qt.WindowType.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.resize(460, 240)
+        screen = QGuiApplication.primaryScreen().availableGeometry()
+        self.move(screen.center().x() - 230, screen.center().y() - 120)
+
+    def paintEvent(self, _event):
+        from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainterPath
+        from PySide6.QtCore import QRectF
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(self.rect()), 12, 12)
+        gradient = QLinearGradient(0, 0, 0, self.height())
+        gradient.setColorAt(0, QColor(16, 32, 29))
+        gradient.setColorAt(1, QColor(13, 20, 19))
+        p.fillPath(path, gradient)
+        p.drawPixmap(QPoint(self.width() // 2 - 28, 46), icons.pixmap("logo", "#2FD4C2", 56))
+        title = QFont(THEME.display_family or THEME.family)
+        title.setPixelSize(28)
+        title.setWeight(QFont.Weight.DemiBold)
+        p.setFont(title)
+        p.setPen(QColor("#E8EEEC"))
+        p.drawText(QRect(0, 112, self.width(), 40), Qt.AlignmentFlag.AlignCenter, core.APP_NAME)
+        body = QFont(THEME.family)
+        body.setPixelSize(15)
+        p.setFont(body)
+        p.setPen(QColor("#6F807B"))
+        p.drawText(QRect(0, 150, self.width(), 26), Qt.AlignmentFlag.AlignCenter,
+                   "PDF · Фото · Видео · Сканер" if core.LANG == "ru" else "PDF · Photo · Video · Scanner")
+        small = QFont(THEME.family)
+        small.setPixelSize(11)
+        p.setFont(small)
+        p.setPen(QColor("#5A6B66"))
+        p.drawText(QRect(14, self.height() - 26, 300, 18), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                   core.APP_CREDIT)
+        p.drawText(QRect(self.width() - 114, self.height() - 26, 100, 18),
+                   Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, f"v{core.APP_VERSION}")
+        p.fillRect(QRect(0, self.height() - 5, self.width(), 5), QColor("#1D2B28"))
+        p.fillRect(QRect(0, self.height() - 5, self.width() // 3, 5), QColor("#2FD4C2"))
+        p.end()
+
+
 def create_app(argv=None):
     app = QApplication.instance() or QApplication(argv or sys.argv[:1])
     app.setApplicationName(core.APP_NAME)
@@ -464,8 +519,11 @@ def create_app(argv=None):
 
 def run(cli_paths=None):
     app = create_app()
+    splash = Splash()
+    splash.show()
+    app.processEvents()
     window = MainWindow()
     window.show()
+    splash.close()
     window.start_services(cli_paths or [])
-    core._BOOT_SPLASH_STOP.set()
     return app.exec()

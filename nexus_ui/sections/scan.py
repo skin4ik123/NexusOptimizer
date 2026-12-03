@@ -1334,36 +1334,8 @@ class ScanSection(Page, SectionCore):
         self._start_task(work)
 
     @staticmethod
-    def _plain_jpg(src: str, out: str, stop=None) -> bool:
-        if core.paths_alias(src, out):
-            return False
-        try:
-            image = core.ScanSessionStore.open_image(src)
-            with Image.open(src) as original:
-                copy_jpeg = original.format == "JPEG" and not core.ScanSessionStore.rotation(src)
-            extra = {"dpi": image.info["dpi"]} if image.info.get("dpi") else {}
-            if image.mode in ("RGBA", "LA", "P", "PA"):
-                rgba = image.convert("RGBA")
-                image = Image.new("RGB", rgba.size, "white")
-                image.paste(rgba, mask=rgba.getchannel("A"))
-            elif image.mode not in ("L", "RGB"):
-                image = image.convert("RGB")
-            with core.AtomicOutput(out, core.TEMP_DIR, stop) as stage:
-                if copy_jpeg:
-                    shutil.copy2(src, stage.path)
-                else:
-                    image.save(stage.path, "JPEG", quality=92, optimize=True, **extra)
-                with Image.open(stage.path) as check:
-                    check.load()
-                    if ImageOps.exif_transpose(check).size != image.size:
-                        return False
-                stage.commit()
-            return True
-        except core.ProcessingCancelled:
-            return False
-        except Exception as error:
-            core._log_exc("export scan JPEG", error)
-            return False
+    def _plain_jpg(src: str, out: str, stop=core.stop_flag) -> bool:
+        return core.plain_scan_jpeg(src, out, stop)
 
     # ------------------------------------------------------------------ thumbnails
     def request_thumb(self, path, size, key):
