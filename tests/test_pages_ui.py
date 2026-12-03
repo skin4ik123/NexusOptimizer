@@ -277,6 +277,38 @@ def scenario(name, root):
             assert not sec.is_running
             assert sorted(x.name for x in source.rglob("*")) == before, "nothing new was written"
 
+        elif name == "pdf-merge":
+            # The real button, the save dialog's answer (forward slashes, as the
+            # Windows dialog gives), the toast and its "Open folder" button.
+            import pymupdf as fitz
+            from PySide6.QtWidgets import QFileDialog
+            import nexus_ui.sections.base as base
+            sec = qh.section(app, window, "pdf")
+            parts = []
+            for i, pages in enumerate((2, 1)):
+                path = source / f"part{i}.pdf"
+                with fitz.open() as doc:
+                    for k in range(pages):
+                        doc.new_page().insert_text((72, 72), f"part {i} page {k}")
+                    doc.set_toc([[1, f"Part {i}", 1]])
+                    doc.save(path)
+                parts.append(str(path))
+            sec.add_paths(parts)
+            out = root / "merged result.pdf"
+            QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (out.as_posix(), "PDF (*.pdf)"))
+            opened = []
+            base.QDesktopServices.openUrl = staticmethod(lambda url: opened.append(url.toLocalFile()) or True)
+            sec.btn_extra.click()
+            assert qh.pump(app, lambda: not sec.is_running and out.exists(), 60), "Merge made no PDF"
+            with fitz.open(out) as doc:
+                assert doc.page_count == 3, doc.page_count
+                assert [t[1] for t in doc.get_toc()] == ["Part 0", "Part 1"], doc.get_toc()
+            assert qh.pump(app, lambda: sec.toasts.current is not None and sec.toasts.current.action_button is not None, 5), \
+                "no toast with Open folder"
+            sec.toasts.current.action_button.click()
+            settle(0.2)
+            assert opened and Path(opened[0]).resolve() == out.parent.resolve(), f"Open folder opened {opened}"
+
         elif name == "big-list":
             sec = qh.section(app, window, "img")
             photos = []
@@ -361,7 +393,7 @@ if __name__ == "__main__":
     else:
         failed = 0
         with tempfile.TemporaryDirectory(prefix="nexus-pages-") as directory:
-            for name in args.only or ("scroll", "selection", "drag-out", "photo-merge", "big-list", "busy-original"):
+            for name in args.only or ("scroll", "selection", "drag-out", "photo-merge", "pdf-merge", "big-list", "busy-original"):
                 case = Path(directory) / name
                 case.mkdir()
                 run = subprocess.run([sys.executable, __file__, "--scenario", name, "--root", str(case)],

@@ -192,8 +192,9 @@ def divider() -> QFrame:
 class ToggleSwitch(QAbstractButton):
     """Windows 11 toggle: pill track, sliding knob, optional label on the right."""
 
-    def __init__(self, text: str = "", checked: bool = False, parent=None):
+    def __init__(self, text: str = "", checked: bool = False, parent=None, wrap: bool = False):
         super().__init__(parent)
+        self._wrap = wrap
         self.setCheckable(True)
         self.setChecked(checked)
         self.setText(text)
@@ -202,7 +203,13 @@ class ToggleSwitch(QAbstractButton):
         self._anim = QVariantAnimation(self, duration=140, easingCurve=QEasingCurve.Type.OutCubic)
         self._anim.valueChanged.connect(self._moved)
         self.toggled.connect(self._animate)
-        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        if wrap:
+            # in a narrow column a long label wraps onto a second line instead of being cut off
+            policy = QSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+            policy.setHeightForWidth(True)
+            self.setSizePolicy(policy)
+        else:
+            self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
 
     def _animate(self, on):
         self._anim.stop()
@@ -225,6 +232,23 @@ class ToggleSwitch(QAbstractButton):
         fm = QFontMetrics(self.font())
         text_w = fm.horizontalAdvance(self.text()) + 12 if self.text() else 0
         return QSize(40 + text_w, 28)
+
+    def minimumSizeHint(self):
+        if not self._wrap:
+            return super().minimumSizeHint()
+        fm = QFontMetrics(self.font())
+        longest = max((fm.horizontalAdvance(word) for word in self.text().split()), default=0)
+        return QSize(56 + longest if self.text() else 40, 28)
+
+    def hasHeightForWidth(self):
+        return self._wrap and bool(self.text())
+
+    def heightForWidth(self, width):
+        if not self._wrap or not self.text():
+            return 28
+        box = QFontMetrics(self.font()).boundingRect(QRect(0, 0, max(10, width - 52), 10000),
+                                                     Qt.TextFlag.TextWordWrap, self.text())
+        return max(28, box.height() + 8)
 
     def paintEvent(self, _event):
         p = QPainter(self)
@@ -251,7 +275,8 @@ class ToggleSwitch(QAbstractButton):
         if self.text():
             p.setPen(color("text" if self.isEnabled() else "disabled"))
             p.drawText(QRect(52, 0, self.width() - 52, self.height()),
-                       Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self.text())
+                       Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft
+                       | (Qt.TextFlag.TextWordWrap if self._wrap else Qt.TextFlag(0)), self.text())
         p.end()
 
     def enterEvent(self, event):
@@ -470,7 +495,9 @@ class InfoBar(QFrame):
         if action:
             caption, callback = action
             self.action_button = button(caption, "external")
-            self.action_button.clicked.connect(callback)
+            # clicked(bool) would land in the callback's first parameter (the
+            # folder of "Open folder" became False and nothing opened)
+            self.action_button.clicked.connect(lambda _checked=False, run=callback: run())
             self.action_button.clicked.connect(self.dismiss)
             lay.addWidget(self.action_button, 0, Qt.AlignmentFlag.AlignVCenter)
         close = QToolButton()

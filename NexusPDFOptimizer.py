@@ -895,6 +895,11 @@ TRANSLATIONS = {
         "photo_files": "Фото и папки",
         "video_files": "Видеофайлы и папки",
         "quality_short": "Кач.",
+        "photo_dpi": "DPI фото",
+        "text_layer_hint": "Текст на белой бумаге хранится отдельным чётким слоем до 300 dpi; DPI и качество — для фото и фона.",
+        "pdf_note_text": "текст {dpi} dpi",
+        "pdf_note_bg": "фон {dpi} dpi",
+        "pdf_note_pictures": "картинки {dpi} dpi",
         "photo_quality": "Качество (чем меньше — тем сильнее сжатие)",
         "format": "Формат",
         "max_side": "Макс. ширина/высота (пиксели)",
@@ -1138,6 +1143,11 @@ TRANSLATIONS = {
         "photo_files": "Photos and folders",
         "video_files": "Video files and folders",
         "quality_short": "Qual.",
+        "photo_dpi": "Photo DPI",
+        "text_layer_hint": "Text on white paper is kept as a separate crisp layer up to 300 dpi; DPI and quality apply to photos and the background.",
+        "pdf_note_text": "text {dpi} dpi",
+        "pdf_note_bg": "background {dpi} dpi",
+        "pdf_note_pictures": "pictures {dpi} dpi",
         "photo_quality": "Quality (lower = stronger compression)",
         "format": "Format",
         "max_side": "Max width/height (px)",
@@ -3548,6 +3558,43 @@ def _pdf_output_ok(path: str, pages_expected: int, source: str = None) -> bool:
     except Exception as e:
         _log_exc("pdf validation", e)
         return False
+
+
+def pdf_scan_summary(path: str) -> str:
+    """What the pictures of a saved PDF really are, for the log: the text
+    layer's resolution, the paper background's and that of ordinary pictures
+    (the DPI setting covers only the last two)."""
+    found = {"text": set(), "bg": set(), "pictures": set()}
+    try:
+        with fitz.open(path) as doc:
+            for page in doc:
+                images = {im[0]: im for im in page.get_images(full=True)}
+                for info in page.get_image_info(xrefs=True):
+                    im = images.get(info.get("xref", 0))
+                    width_in = (info["bbox"][2] - info["bbox"][0]) / 72.0
+                    if not im or width_in <= 0.5:
+                        continue
+                    dpi = round(info["width"] / width_in)
+                    if doc.xref_get_key(im[0], "ImageMask")[1] == "true" or im[8] == "CCITTFaxDecode":
+                        found["text"].add(dpi)
+                    elif im[-1] and doc.xref_get_key(im[0], "Mask")[0] == "xref":
+                        # ink colour of a layered page (a few dots per millimetre by
+                        # design); its mask is text at full resolution
+                        mask = int(doc.xref_get_key(im[0], "Mask")[1].split()[0])
+                        if doc.xref_get_key(mask, "ImageMask")[1] == "true":
+                            found["text"].add(round(int(doc.xref_get_key(mask, "Width")[1]) / width_in))
+                    elif im[-1]:
+                        found["bg"].add(dpi)
+                    else:
+                        found["pictures"].add(dpi)
+    except Exception as e:
+        _log_exc("pdf summary", e)
+        return ""
+
+    def span(values):
+        low, high = min(values), max(values)
+        return str(low) if high - low < 5 else f"{low}–{high}"
+    return ", ".join(t("pdf_note_" + key).format(dpi=span(values)) for key, values in found.items() if values)
 
 
 def _pdf_same_file(inp: str, out: str) -> bool:

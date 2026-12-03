@@ -63,8 +63,9 @@ class PdfSection(FileSection):
         lay.setSpacing(6)
         self.dpi_slider, self.dpi_label = slider(50, 220, 130, 110)
         self.q_slider, self.q_label = slider(25, 85, 55, 100)
-        for item in (QLabel("DPI"), self.dpi_slider, self.dpi_label, QLabel(t("quality_short")), self.q_slider, self.q_label):
+        for item in (QLabel(t("photo_dpi")), self.dpi_slider, self.dpi_label, QLabel(t("quality_short")), self.q_slider, self.q_label):
             lay.addWidget(item)
+        self.custom.setToolTip(t("text_layer_hint"))
         self.custom.hide()
         self.gray_toggle = w.ToggleSwitch(t("gray_scan_pdf"))
         card.addLayout(self.row(w.label(t("preset"), "strong"), self.preset_combo, self.custom, None,
