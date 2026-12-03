@@ -127,6 +127,7 @@ class FileSection(Page, SectionCore):
         self.btn_remove.clicked.connect(self.remove_selected)
         self.btn_clear = commands.add(w.button(t("clear_list"), "trash", subtle=True))
         self.btn_clear.clicked.connect(self.clear_files)
+        self.btn_clear.setToolTip(f"{t('clear_list')} · Ctrl+Delete")
         commands.add_stretch()
         if self.EXTRA:
             key, method = self.EXTRA

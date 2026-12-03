@@ -123,6 +123,7 @@ class SettingsPage(ScrollPage):
         self.ctx_toggle = w.ToggleSwitch("", core.is_context_menu_registered())
         self.ctx_toggle.toggled.connect(self._on_ctx)
         self.inner.addWidget(setting_card("menu", t("ctx_menu"), t("ctx_hint").replace("\n", " "), self.ctx_toggle))
+        self.inner.addWidget(setting_card("keyboard", t("hotkeys"), t("hotkeys_list"), QWidget()))
         note = w.label(t("session_cleanup_hint"), "caption", wrap=True)
         note.setContentsMargins(4, 10, 4, 0)
         self.inner.addWidget(note)

@@ -314,6 +314,65 @@ def scenario(name, root):
             sec.toasts.current.dismiss()
             assert qh.pump(app, lambda: sec.toasts.current is None, 3), "a toast on a hidden page stayed"
 
+        elif name == "hotkeys":
+            from PySide6.QtWidgets import QApplication
+            window.activateWindow()
+            QApplication.setActiveWindow(window)
+            settle(0.2)
+
+            def press(key, modifier=Qt.KeyboardModifier.NoModifier, target=None):
+                QTest.keyClick(target or QApplication.focusWidget() or window, key, modifier)
+                settle(0.1)
+            # F2 scans on the scanner page only; a second F2 never stops a scan
+            pdf = qh.section(app, window, "pdf")
+            calls = []
+            from nexus_ui.sections.scan import ScanSection
+            original_scan = ScanSection.scan
+            ScanSection.scan = lambda self: calls.append("scan")
+            try:
+                press(Qt.Key.Key_F2)
+                assert window.current is pdf and calls == [], "F2 does nothing outside the scanner"
+                qh.section(app, window, "scan")
+                press(Qt.Key.Key_F2)
+                assert calls == ["scan"], calls
+                window.current._job = object()       # a scan is running
+                press(Qt.Key.Key_F2)
+                assert calls == ["scan"], "F2 must not stop a running scan"
+                window.current._job = None
+            finally:
+                ScanSection.scan = original_scan
+            # Ctrl+Delete clears the current page's list
+            pdf = qh.section(app, window, "pdf")
+            docs = []
+            for i in range(3):
+                path = source / f"doc{i}.pdf"
+                path.write_bytes(b"%PDF-1.4\n%%EOF\n")
+                docs.append(str(path))
+            pdf.add_paths(docs)
+            assert len(pdf.files) == 3
+            pdf.more.set_expanded(True)
+            settle(0.2)
+            pdf.rename_edit.setFocus()
+            settle(0.1)
+            assert QApplication.focusWidget() is pdf.rename_edit
+            pdf.rename_edit.setText("report final")
+            pdf.rename_edit.setCursorPosition(0)
+            press(Qt.Key.Key_Delete, Qt.KeyboardModifier.ControlModifier, pdf.rename_edit)
+            assert len(pdf.files) == 3, "Ctrl+Delete in a text field edits the text, not the list"
+            assert pdf.rename_edit.text().strip() == "final", pdf.rename_edit.text()
+            pdf.list.setFocus()
+            press(Qt.Key.Key_Delete, Qt.KeyboardModifier.ControlModifier, pdf.list)
+            assert pdf.files == [], pdf.files
+            assert all(Path(x).exists() for x in docs), "clearing the list never touches files"
+            sec = qh.section(app, window, "scan")
+            pages = [page_image(source / f"h{i}.jpg", i) for i in range(1, 4)]
+            sec.add_paths(pages)
+            settle()
+            sec.grid.setFocus()
+            press(Qt.Key.Key_Delete, Qt.KeyboardModifier.ControlModifier, sec.grid)
+            assert sec.pages == [], sec.pages
+            assert len(nx.ScanSessionStore.recovery()) >= 3, "cleared pages can be restored"
+
         elif name == "big-list":
             sec = qh.section(app, window, "img")
             photos = []
@@ -398,7 +457,7 @@ if __name__ == "__main__":
     else:
         failed = 0
         with tempfile.TemporaryDirectory(prefix="nexus-pages-") as directory:
-            for name in args.only or ("scroll", "selection", "drag-out", "photo-merge", "pdf-merge", "big-list", "busy-original"):
+            for name in args.only or ("scroll", "selection", "drag-out", "photo-merge", "pdf-merge", "hotkeys", "big-list", "busy-original"):
                 case = Path(directory) / name
                 case.mkdir()
                 run = subprocess.run([sys.executable, __file__, "--scenario", name, "--root", str(case)],

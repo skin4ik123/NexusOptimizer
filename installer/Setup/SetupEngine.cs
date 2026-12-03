@@ -200,6 +200,7 @@ public static class SetupEngine
         else
             psi.CreateNoWindow = true;
 
+        var keep = BackupUserData();
         try
         {
             using var process = Process.Start(psi)
@@ -218,6 +219,80 @@ public static class SetupEngine
             Console.Error.WriteLine($"NexusOptimizerSetup: could not start msiexec: {ex.Message}");
             return new InstallResult(1603, logPath);
         }
+        finally
+        {
+            RestoreUserData(keep);
+        }
+    }
+
+    // ---- settings across an upgrade ----
+    //
+    // Windows Installer removes the installed version before it lays down the
+    // new one, and the removal deletes %APPDATA%\NexusOptimizer with it: the
+    // "NOT UPGRADINGPRODUCTCODE" condition on the data-cleanup component is
+    // only evaluated when a component is installed, never when it is removed.
+    // Every update so far therefore reset the settings, the language and the
+    // history. The folders are copied aside first and whatever went missing is
+    // put back, which also covers versions already installed with that MSI.
+
+    private static IEnumerable<string> UserDataFolders()
+    {
+        yield return Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "NexusOptimizer");
+        yield return Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "NexusOptimizer");
+    }
+
+    /// <summary>Copies of the user's data folders (folder → copy); empty when there are none.</summary>
+    internal static Dictionary<string, string> BackupUserData()
+    {
+        var copies = new Dictionary<string, string>();
+        foreach (var folder in UserDataFolders())
+        {
+            try
+            {
+                if (!Directory.Exists(folder))
+                    continue;
+                var copy = Path.Combine(Path.GetTempPath(), "NexusOptimizer-keep-" + Guid.NewGuid().ToString("N"));
+                CopyDirectory(folder, copy);
+                copies[folder] = copy;
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine("NexusOptimizerSetup: settings backup: " + ex.Message);
+            }
+        }
+        return copies;
+    }
+
+    /// <summary>Puts back every file the install removed; files that are still there are left alone.</summary>
+    internal static void RestoreUserData(Dictionary<string, string> copies)
+    {
+        foreach (var pair in copies)
+        {
+            try
+            {
+                CopyMissing(pair.Value, pair.Key);
+                Directory.Delete(pair.Value, recursive: true);
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine("NexusOptimizerSetup: settings restore: " + ex.Message);
+            }
+        }
+    }
+
+    private static void CopyMissing(string from, string to)
+    {
+        Directory.CreateDirectory(to);
+        foreach (var file in Directory.GetFiles(from))
+        {
+            var target = Path.Combine(to, Path.GetFileName(file));
+            if (!File.Exists(target))
+                File.Copy(file, target);
+        }
+        foreach (var dir in Directory.GetDirectories(from))
+            CopyMissing(dir, Path.Combine(to, Path.GetFileName(dir)));
     }
 
     // ---- migration from the previous installer (Inno Setup) ----

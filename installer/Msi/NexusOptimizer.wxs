@@ -98,9 +98,11 @@
     </StandardDirectory>
 
     <ComponentGroup Id="DataCleanup">
-      <!-- NOT UPGRADINGPRODUCTCODE is required: an upgrade removes the previous
-           version the same way, and without it every upgrade would wipe the
-           user's settings and history. -->
+      <!-- The condition only decides whether the component is installed; it is
+           NOT evaluated when the component is removed, so the removal of the
+           previous version during a major upgrade still deletes the folder.
+           NexusOptimizerSetup.exe copies the data folders aside before msiexec
+           and puts back what went missing (SetupEngine.BackupUserData). -->
       <Component Id="DataCleanupComponent" Directory="NexusDataDir"
                  Guid="D5A83F61-7C24-4B98-9E17-6F2A0B44C7D3"
                  Condition="NOT UPGRADINGPRODUCTCODE">
