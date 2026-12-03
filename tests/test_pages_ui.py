@@ -67,8 +67,10 @@ def scenario(name, root):
     def click(sec, path, modifier=Qt.KeyboardModifier.NoModifier, where="thumb"):
         grid = sec.grid
         grid.doItemsLayout()   # icon-mode layout is lazy; a click must hit the card it aims at
+        index = grid.model().index(sec.pages.index(path))
+        grid.scrollTo(index)   # a small screen shows only part of the grid
         settle(0.05)
-        rect = grid.visualRect(grid.model().index(sec.pages.index(path)))
+        rect = grid.visualRect(index)
         from nexus_ui.sections.scan import PageDelegate
         _card, thumb, check, _l, _r, _n = PageDelegate.rects(rect)
         point = (check if where == "check" else thumb).center().toPoint()
