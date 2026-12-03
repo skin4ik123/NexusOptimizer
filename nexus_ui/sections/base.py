@@ -155,6 +155,7 @@ class FileSection(Page, SectionCore):
 
     def _build_action_bar(self):
         bar = w.Card(spacing=8, margins=(16, 10, 16, 12))
+        self.toasts.above = bar
         self.progress = QProgressBar()
         self.progress.setRange(0, 1000)
         self.progress.setValue(0)

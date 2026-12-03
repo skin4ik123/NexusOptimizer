@@ -507,6 +507,7 @@ class ToastHost:
     def __init__(self, host: QWidget):
         self.host = host
         self.current: InfoBar | None = None
+        self.above: QWidget | None = None   # toasts sit above this bar, never over its buttons
 
     def show(self, text, kind="ok", action=None, timeout=6000) -> InfoBar:
         if self.current is not None:
@@ -539,7 +540,10 @@ class ToastHost:
             return
         w = min(hint.width(), max(280, self.host.width() - 48))
         bar.resize(w, bar.heightForWidth(w) if bar.hasHeightForWidth() else hint.height())
-        bar.move(self.host.width() - bar.width() - 24, self.host.height() - bar.height() - 24)
+        bottom = self.host.height() - 24
+        if self.above is not None and self.above.isVisible():
+            bottom = self.above.mapTo(self.host, QPoint(0, 0)).y() - 12
+        bar.move(self.host.width() - bar.width() - 24, max(8, bottom - bar.height()))
 
 
 # ------------------------------------------------------------------ file list
