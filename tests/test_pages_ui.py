@@ -198,7 +198,7 @@ def scenario(name, root):
             assert len(sec.pages) == 6
 
         elif name == "drag-out":
-            import fitz
+            import pymupdf as fitz
             app.show("scan")
             sec = app.current
             pages = [page_image(source / f"p{i}.jpg", i) for i in range(1, 5)]
@@ -286,7 +286,7 @@ def scenario(name, root):
             assert sec.pages[-1] == outside and len(sec.pages) == 5
 
         elif name == "photo-merge":
-            import fitz
+            import pymupdf as fitz
             app.show("img")
             sec = app.current
             big = []

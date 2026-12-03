@@ -6,7 +6,7 @@ from PyInstaller.utils.hooks import collect_all
 
 # No "twain" here: TWAIN is called through a first-party ctypes binding, so no
 # separate package is needed (see requirements.txt).
-hiddenimports = ["fitz", "pymupdf", "darkdetect",
+hiddenimports = ["pymupdf", "darkdetect",
                  "PIL.Image", "PIL.ImageOps", "PIL.ImageStat"]
 datas, binaries = [], []
 for pkg in ("customtkinter", "tkinterdnd2", "imageio_ffmpeg", "comtypes",
@@ -29,7 +29,11 @@ a = Analysis(
     binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
-    excludes=["numpy", "pandas", "scipy", "matplotlib",
+    # pymupdf.layout / pymupdf4llm / onnxruntime: the AI text-layout stack
+    # PyMuPDF 2 declares as dependencies; it is installed with --no-deps
+    # (requirements-pymupdf.txt) and must never end up in the build.
+    excludes=["numpy", "pandas", "scipy", "matplotlib", "onnxruntime",
+              "pymupdf.layout", "pymupdf4llm", "pymupdf_layout",
               "PyQt5", "PySide6", "IPython"],
     noarchive=False,
 )

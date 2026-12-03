@@ -1,15 +1,16 @@
 # Nexus Optimizer - pinned version ranges.
 # The upper bounds guard against silent API breakage (rewrite_images in PyMuPDF,
-# for one).
-customtkinter>=5.2.2,<5.3
-pillow>=10.4,<12
-pymupdf>=1.24.14,<1.27
-pikepdf>=9.4,<10
-tkinterdnd2>=0.4.2,<0.5
-imageio-ffmpeg>=0.5.1,<0.7
-comtypes>=1.4.6,<1.6
-pillow-heif>=0.18,<2.0
-pyinstaller>=6.10,<7.0
+# for one; customtkinter internals are patched in _tune_customtkinter).
+# PyMuPDF is NOT listed here: install it from requirements-pymupdf.txt with
+# --no-deps (see that file).
+customtkinter>=6.0,<6.1
+pillow>=13.0,<14
+pikepdf>=10.18,<11
+tkinterdnd2>=0.7,<0.8
+imageio-ffmpeg>=0.8.2,<0.9
+comtypes>=1.5,<1.6
+pillow-heif>=1.9,<2.0
+pyinstaller>=6.22,<7.0
 
 # pytwain is deliberately absent: it is distributed strictly under GPL-2.0, with
 # no "or later", which is incompatible with both AGPL-3.0 (PyMuPDF) and GPL-3.0

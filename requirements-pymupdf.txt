@@ -1,0 +1,7 @@
+# PyMuPDF, installed separately:  pip install --no-deps -r requirements-pymupdf.txt
+# Since 2.0 the package declares its optional AI text-layout stack (onnxruntime,
+# numpy, networkx, pymupdf4llm, pymupdf-layout; about 120 MB) as hard
+# dependencies. Nexus Optimizer only uses the core, which imports none of them,
+# so they are skipped. The tests (tests/test_core.py and the PDF suites) run
+# against exactly this installation.
+pymupdf>=2.2,<2.3

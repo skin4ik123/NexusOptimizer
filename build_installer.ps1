@@ -59,6 +59,9 @@ if (-not $SkipApp) {
     & $py -m pip install --upgrade pip wheel --quiet
     & $py -m pip install -r requirements.txt --quiet
     if ($LASTEXITCODE -ne 0) { Fail "pip install" }
+    # PyMuPDF core only, without its optional AI stack (see requirements-pymupdf.txt)
+    & $py -m pip install --no-deps -r requirements-pymupdf.txt --quiet
+    if ($LASTEXITCODE -ne 0) { Fail "pip install pymupdf" }
 
     & $py make_icon.py
     Get-Process NexusOptimizer, NexusScan64, NexusScan32 -ErrorAction SilentlyContinue | Stop-Process -Force

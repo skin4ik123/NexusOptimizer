@@ -450,7 +450,7 @@ def test_scan_section_end_to_end():
     """Open the Scanner section, scan a skewed two-sided batch with blank
     backs, check what the user would see, rotate a page, save the PDF."""
     needs_virtual_scanner()
-    import fitz
+    import pymupdf as fitz
     d = Path(tempfile.mkdtemp(prefix="nexus_e2e_"))
     saved_store = nexus.ScanSessionStore.DIR, nexus.ScanSessionStore.FILE
     saved_settings = nexus.load_settings()

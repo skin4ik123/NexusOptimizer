@@ -922,7 +922,8 @@ class _LazyMod:
         return getattr(mod, item)
 
 
-fitz = _LazyMod("fitz")
+# PyMuPDF 2 deprecates the "fitz" module name
+fitz = _LazyMod("pymupdf")
 pikepdf = _LazyMod("pikepdf")
 
 # Drag&Drop: tkinterdnd2 (нативный OLE, юникод-пути). windnd удалён —
@@ -3000,7 +3001,7 @@ def detect_skew_angle(im) -> float:
 
     def score(angle: float) -> float:
         r = ink.rotate(angle, resample=Image.Resampling.BILINEAR, expand=False, fillcolor=0)
-        prof = list(r.resize((1, r.size[1]), Image.Resampling.BOX).getdata())
+        prof = list(r.resize((1, r.size[1]), Image.Resampling.BOX).tobytes())  # mode L: one byte per row
         return float(sum((prof[i + 1] - prof[i]) ** 2 for i in range(len(prof) - 1)))
 
     base = score(0.0)
