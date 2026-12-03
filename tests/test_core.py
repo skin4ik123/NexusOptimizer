@@ -559,7 +559,9 @@ def test_text_scan_becomes_sharp_1bit_g4():
 
 def test_1bit_is_refused_when_something_would_be_lost():
     """Colour (a blue signature), grey shading, pale pencil notes, and the
-    "quality" preset all keep the page as a picture with every grey level."""
+    "quality" preset never turn the page into plain 1-bit: it stays a picture
+    with every grey level, or (white paper) layers that keep that picture
+    under the text."""
     if not nexus.HAS_G4:
         print("SKIP 1-bit: Pillow without libtiff")
         return
@@ -581,6 +583,95 @@ def test_1bit_is_refused_when_something_would_be_lost():
         _text_scan_pdf(src)
         _i, ok, msg, _o, _n = _compress(src, out, "quality")
         assert not ok or _first_image_filter(out)[0] != "/CCITTFaxDecode", "quality keeps grey"
+
+
+def _office_scan_pdf(path, paper=(247, 247, 245), stamp=True):
+    """One A4 page as an office MFP scans it at 300 dpi: printed text and a
+    table, a blue stamp and signature, grey paper noise, JPEG."""
+    import io
+    import math
+    from PIL import Image, ImageChops, ImageDraw
+    fitz = _fitz()
+    doc, a4 = _a4_doc()
+    page = doc.new_page(width=a4.width, height=a4.height)
+    text = ("CREW LIST  M/V EVORA  voyage 2026-41  port of arrival Cartagena. "
+            "Name, rank, nationality, date and place of birth, passport number. ") * 9
+    page.insert_textbox(fitz.Rect(50, 60, a4.width - 50, 380), text, fontsize=10)
+    for row in range(14):
+        y = 400 + row * 24
+        page.draw_line(fitz.Point(50, y), fitz.Point(a4.width - 50, y))
+        page.insert_text((56, y + 16), f"{row + 1:2d}  SEAMAN {row:02d}   AB   PHL   1990-0{row % 9 + 1}-12   P{4470120 + row}",
+                         fontsize=9)
+    pix = page.get_pixmap(dpi=300)
+    doc.close()
+    img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+    img = ImageChops.multiply(img, Image.new("RGB", img.size, paper))
+    draw = ImageDraw.Draw(img)
+    if stamp:
+        cx, cy = 1750, 3000
+        draw.ellipse((cx - 220, cy - 220, cx + 220, cy + 220), outline=(40, 70, 175), width=12)
+        draw.ellipse((cx - 180, cy - 180, cx + 180, cy + 180), outline=(40, 70, 175), width=6)
+        draw.line([(300 + t * 6, 3050 + 60 * math.sin(t / 9)) for t in range(110)], fill=(25, 35, 120), width=7)
+    img = Image.blend(img, Image.effect_noise(img.size, 18).convert("RGB"), 0.03)
+    doc, a4 = _a4_doc()
+    doc.new_page(width=a4.width, height=a4.height).insert_image(a4, stream=_jpeg(img, 90))
+    doc.save(path)
+    doc.close()
+
+
+def _text_masks(path) -> list:
+    """1-bit text masks of page 1: the ink-colour layer paints through them."""
+    fitz = _fitz()
+    with fitz.open(path) as doc:
+        found = []
+        for x in doc[0].get_images(full=True):
+            kind, value = doc.xref_get_key(x[0], "Mask")
+            if kind == "xref":
+                mask = int(value.split()[0])
+                if doc.xref_get_key(mask, "ImageMask")[1] == "true":
+                    found.append((mask, int(doc.xref_get_key(mask, "Width")[1]),
+                                  doc.xref_get_key(mask, "Filter")[1]))
+        return found
+
+
+def test_office_scan_becomes_crisp_layers_under_100kb():
+    """A document on white paper (text, table, blue stamp and signature)
+    becomes a 1-bit text layer over a light paper layer: about 100 KB per A4
+    page in the smart profile, the stamp stays blue and the page looks like
+    the scan. Tinted paper stays an ordinary JPEG."""
+    if not nexus.HAS_G4:
+        print("SKIP layers: Pillow without libtiff")
+        return
+    from PIL import ImageChops
+    fitz = _fitz()
+    with tempfile.TemporaryDirectory() as d:
+        src, out = os.path.join(d, "scan.pdf"), os.path.join(d, "out.pdf")
+        _office_scan_pdf(src)
+        _i, ok, msg, orig, new = _compress(src, out, "smart", threads=2)
+        assert ok, msg
+        masks = _text_masks(out)
+        assert masks, "a white-paper document becomes layers"
+        assert masks[0][2] == "/CCITTFaxDecode" and masks[0][1] >= 1650, ("text mask: G4, 200 dpi or more", masks)
+        assert new <= 110 * 1024, f"{new // 1024} KB for one A4 page"
+        a, b = _render(src, dpi=100), _render(out, dpi=100)
+        hist = ImageChops.difference(a.convert("L"), b.convert("L")).histogram()
+        mean = sum(i * c for i, c in enumerate(hist)) / sum(hist)
+        assert mean < 8, f"the page looks different: {mean:.1f}"
+
+        def blue(path):
+            with fitz.open(path) as doc:
+                pix = doc[0].get_pixmap(dpi=100, clip=fitz.Rect(360, 659, 480, 781))   # the stamp
+            return sum(1 for i in range(0, len(pix.samples), 3)
+                       if pix.samples[i + 2] - pix.samples[i] > 40)
+        assert blue(out) >= blue(src) * 0.5 > 0, (blue(src), blue(out))
+        assert _compress(src, os.path.join(d, "a.pdf"), "aggressive")[3] > 0
+        assert os.path.getsize(os.path.join(d, "a.pdf")) <= new, "aggressive is not larger"
+
+        tinted, tout = os.path.join(d, "tinted.pdf"), os.path.join(d, "tinted_out.pdf")
+        _office_scan_pdf(tinted, paper=(236, 222, 178))
+        _i, ok, msg, _o, _n = _compress(tinted, tout, "smart", threads=2)
+        assert ok, msg
+        assert not _text_masks(tout), "tinted paper stays a JPEG"
 
 
 def test_pdf_fonts_are_subset_but_form_fonts_stay_whole():

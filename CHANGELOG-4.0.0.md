@@ -11,6 +11,14 @@ A new interface in the Windows 11 style. Everything the program did before works
 - Dragging files onto the window highlights the area they go to.
 - The command row above a list folds its labels into icons with tooltips when the window is narrow.
 
+## Smaller scanned documents
+
+- A document scanned on white paper (letters, forms, crew lists, certificates) is stored in layers, as office scanners' "high compression PDF" does: the text as a crisp 1-bit layer at up to 300 dpi, the paper as a light 100 dpi picture, and the ink colour (blue stamps, signatures) as a tiny colour layer. An A4 page takes about 80–100 KB in the Smart profile (it was 130–300 KB), with sharper letters than before.
+- The text layer uses the highest of 300, 240 or 200 dpi that keeps the page within about 100 KB (Balanced about 90, Strong about 65, Maximum about 60 KB); a dense page of small print still reads well at 200 dpi.
+- Every layered page is drawn back at reading size and compared with the scan: it must be at least as faithful as the JPEG it replaces, otherwise the JPEG stays. Tinted or aged paper, photographs and grey shading keep the JPEG; the High quality profile never uses layers.
+- Scans at exactly 200 dpi now count as text scans (rounding kept them on JPEG).
+- Checked: MuPDF, PDFium (Edge, Chrome), Poppler and Ghostscript show layered pages correctly; rotated pages, an image shared by several pages, page margins, ICC profiles, invisible OCR text, grey mode, target size and compressing a file twice all keep working. JPEG 2000 was measured as an alternative and was 55 % larger at the same fidelity, so JPEG stays.
+
 ## Faster
 
 - File lists show thousands of files at once (only the visible rows are drawn); 300 photos appear immediately.

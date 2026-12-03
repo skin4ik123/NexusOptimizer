@@ -89,12 +89,14 @@ jobs:
               Start-Sleep -Milliseconds 200
               $app.Refresh()
               if ($app.HasExited) { throw "Installed app exited: $($app.ExitCode)" }
-              if ($app.MainWindowTitle -like 'Nexus Optimizer*') { break }
+              # the loading card is titled 'Nexus Optimizer' too; wait for the main window
+              if ($app.MainWindowTitle -like 'Nexus Optimizer v*') { break }
             }
-            if ($app.MainWindowTitle -notlike 'Nexus Optimizer*') { throw 'Installed main window did not open' }
+            if ($app.MainWindowTitle -notlike 'Nexus Optimizer v*') { throw 'Installed main window did not open' }
             Write-Host "Installed app opened: $($app.MainWindowTitle)"
             Start-Sleep -Milliseconds 600
             & .venv/Scripts/python.exe -c "from PIL import ImageGrab; ImageGrab.grab().save('artifacts/screenshots/installed.png')"
+            $app.Refresh()
             $null = $app.CloseMainWindow()
             if (-not $app.WaitForExit(15000)) { throw 'Installed app did not close normally' }
           } finally {

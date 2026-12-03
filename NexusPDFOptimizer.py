@@ -57,6 +57,7 @@ from nexus_support import (AtomicOutput, ProcessingCancelled, paths_alias,
                            parse_target_bytes, limited_video_scale, remove_owned_tree, unlink_owned)
 import nexus_workers
 import nexus_media
+import nexus_mrc
 from nexus_session import ScanStore
 from nexus_labels import LABELS
 
@@ -2857,6 +2858,7 @@ PDF_SCAN_COVER = 0.80           # картинка на 80 % листа — ст
 PDF_MIN_STREAM = 2048           # мелочь не окупает ни риска, ни времени
 PDF_BILEVEL_DPI = 300           # 1-bit text scans: crisp at 300 dpi, still ~3x below JPEG
 PDF_BILEVEL_MIN_DPI = 200       # below that 1-bit letters turn ragged: JPEG stays
+PDF_PAGE_BUDGET_PER_Q = 1.45    # KB per A4 document scan per JPEG quality point (smart: ~100 KB)
 try:
     from PIL import features as _pil_features
     HAS_G4 = bool(_pil_features.check_codec("libtiff"))
@@ -3175,27 +3177,46 @@ def _pdf_bilevel_threshold(img) -> Optional[int]:
     return threshold
 
 
-def _pdf_encode_g4(img, size) -> Optional[Tuple[bytes, str]]:
-    """CCITT Group 4 stream of a text scan at `size`, or None. The mode tells
-    _pdf_apply_image the bit polarity Pillow's TIFF writer used."""
+def _pdf_page_budget(quality: int, place: dict) -> int:
+    """Bytes a whole-page document scan may take: about 100 KB for an A4 page
+    in the smart profile, less in the stronger ones, scaled by printed size."""
+    area = max(0.25, min(4.0, place["w"] * place["h"] / (595.0 * 842.0)))
+    return int(max(45.0, min(130.0, PDF_PAGE_BUDGET_PER_Q * quality)) * 1024 * area)
+
+
+def _pdf_mask_sizes(size, dpi: float) -> list:
+    """Sizes of a 1-bit page at 300, 240 and 200 dpi (never above the scan)."""
+    out = []
+    for target in nexus_mrc.MASK_DPIS:
+        if target > dpi * 1.02 or target < PDF_BILEVEL_MIN_DPI:
+            continue
+        f = 1.0 if target >= dpi * 0.98 else target / dpi
+        out.append((max(16, round(size[0] * f)), max(16, round(size[1] * f))))
+    return out or [tuple(size)]
+
+
+def _pdf_encode_g4(img, size, dpi: float = 0, budget: int = 0):
+    """CCITT Group 4 of a black-and-white text scan, or None. The highest of
+    300/240/200 dpi whose stream fits `budget` (0: `size` as is). Returns
+    (data, mode, (w, h)); the mode tells _pdf_apply_image the bit polarity
+    Pillow's TIFF writer used."""
     if not HAS_G4:
         return None
     threshold = _pdf_bilevel_threshold(img)
     if threshold is None:
         return None
     gray = img.convert("L") if img.mode != "L" else img
-    if gray.size != tuple(size):
-        gray = gray.resize(tuple(size), Image.Resampling.LANCZOS, reducing_gap=3.0)
-    bw = gray.point(lambda v: 255 if v > threshold else 0, "1")
-    buf = io.BytesIO()
-    bw.save(buf, "TIFF", compression="group4", tiffinfo={278: bw.size[1]})
-    with Image.open(io.BytesIO(buf.getvalue())) as tiff:
-        offsets, counts = tiff.tag_v2.get(273), tiff.tag_v2.get(279)
-        photometric = tiff.tag_v2.get(262)
-    if not offsets or len(offsets) != 1 or photometric not in (0, 1):
-        return None
-    data = buf.getvalue()[offsets[0]:offsets[0] + counts[0]]
-    return data, ("1" if photometric == 1 else "1w")
+    result = None
+    for target in (_pdf_mask_sizes(size, dpi) if budget and dpi else [tuple(size)]):
+        scaled = gray if gray.size == target else gray.resize(target, Image.Resampling.LANCZOS, reducing_gap=3.0)
+        bw = scaled.point(lambda v: 255 if v > threshold else 0, "1")
+        stream = nexus_mrc.g4_stream(bw)
+        if stream is None:
+            return None
+        result = (stream[0], "1" if stream[1] else "1w", bw.size)
+        if not budget or len(stream[0]) <= budget:
+            break
+    return result
 
 
 def _pdf_encode_job(job: dict):
@@ -3205,18 +3226,35 @@ def _pdf_encode_job(job: dict):
     img = Image.frombytes(mode, (job["w"], job["h"]), job.pop("samples"))
     if job["graphic_check"] and _pdf_looks_graphic(img):
         return None
-    bilevel = _pdf_encode_g4(img, job["bilevel"]) if job.get("bilevel") else None
-    if job["gray"] and img.mode != "L":
-        img = img.convert("L")
+    scan = None
+    if job.get("bilevel"):
+        # the page scan at the 1-bit resolution (300 dpi or the scan's own)
+        size = tuple(job["bilevel"])
+        scan = img if img.size == size else img.resize(size, Image.Resampling.LANCZOS, reducing_gap=3.0)
+    bilevel = _pdf_encode_g4(scan, scan.size, job.get("bw_dpi", 0), job.get("budget", 0)) if scan else None
+    jpeg_img = img.convert("L") if job["gray"] and img.mode != "L" else img
     size = (job["new_w"], job["new_h"])
-    if img.size != size:
-        img = img.resize(size, Image.Resampling.LANCZOS, reducing_gap=3.0)
+    if jpeg_img.size != size:
+        jpeg_img = jpeg_img.resize(size, Image.Resampling.LANCZOS, reducing_gap=3.0)
     buf = io.BytesIO()
-    img.save(buf, "JPEG", quality=job["quality"], optimize=True)
-    data, mode, w, h = buf.getvalue(), img.mode, img.size[0], img.size[1]
+    jpeg_img.save(buf, "JPEG", quality=job["quality"], optimize=True)
+    data, mode, w, h = buf.getvalue(), jpeg_img.mode, jpeg_img.size[0], jpeg_img.size[1]
     if bilevel and len(bilevel[0]) < len(data):
-        data, mode, (w, h) = bilevel[0], bilevel[1], job["bilevel"]
-    if len(data) >= job["old_len"] * PDF_IMG_WORTH:
+        data, mode, (w, h) = bilevel[0], bilevel[1], bilevel[2]
+    elif scan is not None and job.get("layers"):
+        # a document on white paper with colour or grey: crisp 1-bit text over
+        # a light paper layer, when that shows the page at least as faithfully
+        if job["gray"] and scan.mode != "L":
+            scan = scan.convert("L")
+        try:
+            layers = nexus_mrc.encode(scan, job["bw_dpi"], job["budget"], job["bg_dpi"], job["bg_quality"],
+                                      compare_jpeg=data)
+        except Exception as e:
+            _log_exc("pdf layered scan", e)
+            layers = None
+        if layers and layers["bytes"] < len(data):
+            data, mode, w, h = layers, "mrc", scan.size[0], scan.size[1]
+    if (data["bytes"] if mode == "mrc" else len(data)) >= job["old_len"] * PDF_IMG_WORTH:
         return None  # выигрыш не стоит потери качества
     return data, mode, w, h
 
@@ -3236,16 +3274,25 @@ def _pdf_prepare_image(doc, xref: int, place: dict, target_dpi: int,
         return None
     sx = sy = 1.0
     bw_size = None
+    scan_keys = {}
     if place["w"] > 1 and place["h"] > 1:
         dpi_x = width / (place["w"] / 72.0)
         dpi_y = height / (place["h"] / 72.0)
         # A whole-page scan dense enough for 1-bit text is decoded at up to
-        # 300 dpi; _pdf_encode_job decides between 1-bit and JPEG.
+        # 300 dpi; _pdf_encode_job decides between 1-bit, layers and JPEG.
         if (bilevel and HAS_G4 and meta["comps"] in (1, 3)
                 and place.get("cover", 0) >= PDF_SCAN_COVER
-                and min(dpi_x, dpi_y) >= PDF_BILEVEL_MIN_DPI):
+                and min(dpi_x, dpi_y) >= PDF_BILEVEL_MIN_DPI * 0.98):  # 200 dpi scans: rounding
             fx, fy = (f if f < 0.95 else 1.0 for f in (PDF_BILEVEL_DPI / dpi_x, PDF_BILEVEL_DPI / dpi_y))
             bw_size = (max(16, int(round(width * fx))), max(16, int(round(height * fy))))
+            scan_keys = {
+                "bw_dpi": min(dpi_x * fx, dpi_y * fy),
+                "budget": _pdf_page_budget(quality, place),
+                # layers need square pixels (a fax at 204 x 98 dpi stays 1-bit or JPEG)
+                "layers": abs(dpi_x - dpi_y) <= 0.03 * max(dpi_x, dpi_y),
+                "bg_dpi": max(60.0, min(100.0, target_dpi * 0.77)),
+                "bg_quality": max(35, min(55, quality - 18)),
+            }
         if max(dpi_x, dpi_y) > target_dpi * PDF_DOWN_TRIGGER:
             # каждая ось — к цели отдельно: растянутый скан (факс 204×98)
             # не теряет плотность по менее плотной оси
@@ -3283,6 +3330,7 @@ def _pdf_prepare_image(doc, xref: int, place: dict, target_dpi: int,
         "new_w": new_w, "new_h": new_h, "gray": gray, "quality": quality,
         "graphic_check": not meta["jpeg"], "old_len": meta["length"],
         "bilevel": bw_size,
+        **scan_keys,
         # собственный ICC-профиль сохраняем, если каналы не менялись
         "keep_cs": meta["cs_val"] if meta["icc"] and not converted and not gray else "",
         "opaque_mask": meta["opaque_mask"],
@@ -3294,6 +3342,9 @@ def _pdf_prepare_image(doc, xref: int, place: dict, target_dpi: int,
 def _pdf_apply_image(doc, xref: int, data: bytes, mode: str, w: int, h: int,
                      keep_cs: str, opaque_mask: bool = False):
     """Подмена потока на месте: все ссылки (страницы, формы) остаются."""
+    if mode == "mrc":
+        _pdf_apply_layers(doc, xref, data)
+        return
     doc.update_stream(xref, data, compress=0)  # снимает Filter и DecodeParms
     if mode in ("1", "1w"):  # CCITT Group 4 from _pdf_encode_g4
         doc.xref_set_key(xref, "Filter", "/CCITTFaxDecode")
@@ -3318,6 +3369,34 @@ def _pdf_apply_image(doc, xref: int, data: bytes, mode: str, w: int, h: int,
     doc.xref_set_key(xref, "DecodeParms", "null")
     if opaque_mask:
         doc.xref_set_key(xref, "SMask", "null")
+
+
+def _pdf_apply_layers(doc, xref: int, layers: dict):
+    """The scan image object becomes a form of the same size that paints the
+    paper layer and then the ink colour through the 1-bit text mask. It stays
+    the same object, so every page and form that shows it keeps working."""
+    def image(data, size, mode, extra=""):
+        new = doc.get_new_xref()
+        doc.update_object(new, f"<</Type/XObject/Subtype/Image/Width {size[0]}/Height {size[1]}"
+                               f"/BitsPerComponent 8/ColorSpace/{'DeviceGray' if mode == 'L' else 'DeviceRGB'}"
+                               f"/Interpolate true{extra}>>")
+        doc.update_stream(new, data, compress=0)
+        doc.xref_set_key(new, "Filter", "/DCTDecode")
+        return new
+
+    mw, mh = layers["mask_size"]
+    mask = doc.get_new_xref()
+    doc.update_object(mask, f"<</Type/XObject/Subtype/Image/Width {mw}/Height {mh}"
+                            f"/ImageMask true/BitsPerComponent 1>>")
+    doc.update_stream(mask, layers["mask"], compress=0)
+    doc.xref_set_key(mask, "Filter", "/CCITTFaxDecode")
+    doc.xref_set_key(mask, "DecodeParms", f"<</K -1/Columns {mw}/Rows {mh}"
+                                          f"/BlackIs1 {'true' if layers['black_is_1'] else 'false'}>>")
+    paper = image(layers["bg"], layers["bg_size"], layers["bg_mode"])
+    ink = image(layers["fg"], layers["fg_size"], layers["fg_mode"], f"/Mask {mask} 0 R")
+    doc.update_object(xref, f"<</Type/XObject/Subtype/Form/BBox[0 0 1 1]"
+                            f"/Resources<</XObject<</P {paper} 0 R/I {ink} 0 R>>>>>>")
+    doc.update_stream(xref, b"/P Do /I Do", compress=0)
 
 
 def _pdf_recompress_images(doc, target_dpi: int, quality: int, force_gray: bool,
