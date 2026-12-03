@@ -61,7 +61,7 @@ from nexus_recovery import RecoveryWindow
 _PDF_WORKER_MODE = "--nexus-pdf-worker" in sys.argv
 
 APP_NAME = "Nexus Optimizer"
-APP_VERSION = "3.11.1"
+APP_VERSION = "3.12.0"
 APP_AUTHOR = "Artur Yurchuk"
 APP_CREDIT = f"Crafted by {APP_AUTHOR}"
 
@@ -877,7 +877,7 @@ def _tune_customtkinter():
 _tune_customtkinter()
 
 try:
-    from PIL import Image, ImageOps, ImageStat
+    from PIL import Image, ImageChops, ImageFilter, ImageOps, ImageStat
     Image.MAX_IMAGE_PIXELS = 250_000_000
 except ImportError:
     _die("Не установлен pillow:  pip install pillow")
@@ -3157,6 +3157,13 @@ PDF_FILE_WORTH = 0.985          # файл: хотя бы на 1,5 % меньш�
 PDF_DOWN_TRIGGER = 1.30         # плотнее цели на треть — уменьшаем до цели
 PDF_SCAN_COVER = 0.80           # картинка на 80 % листа — страница-скан
 PDF_MIN_STREAM = 2048           # мелочь не окупает ни риска, ни времени
+PDF_BILEVEL_DPI = 300           # 1-bit text scans: crisp at 300 dpi, still ~3x below JPEG
+PDF_BILEVEL_MIN_DPI = 200       # below that 1-bit letters turn ragged: JPEG stays
+try:
+    from PIL import features as _pil_features
+    HAS_G4 = bool(_pil_features.check_codec("libtiff"))
+except Exception:
+    HAS_G4 = False
 PDF_INFLIGHT_BYTES = 320 << 20  # пиксели «в работе» одновременно (офисные ПК)
 
 
@@ -3390,9 +3397,11 @@ def _pdf_collect_plan(doc) -> dict:
             if xref <= 0:
                 continue  # inline images have no replaceable object
             sw, sh = _placement_size(info)
-            entry = plan.setdefault(xref, {"w": 0.0, "h": 0.0, "page": pno})
+            entry = plan.setdefault(xref, {"w": 0.0, "h": 0.0, "page": pno, "cover": 0.0})
             entry["w"] = max(entry["w"], sw)
             entry["h"] = max(entry["h"], sh)
+            rect = doc[pno].rect
+            entry["cover"] = max(entry["cover"], sw * sh / max(1.0, rect.width * rect.height))
     return plan
 
 
@@ -3406,6 +3415,91 @@ def _pdf_looks_graphic(img) -> bool:
     return small.getcolors(24 if small.mode == "L" else 256) is not None
 
 
+def _pdf_min_reduce(gray, step: int):
+    """Darkest pixel of every step x step block (thin pale lines survive,
+    unlike an averaging reduction). Shifted copies instead of MinFilter:
+    seven times faster on a 300 dpi page."""
+    w, h = max(1, gray.size[0] // step), max(1, gray.size[1] // step)
+    gray = gray.crop((0, 0, w * step, h * step))
+    first, last = -(step // 2), step - 1 - step // 2
+    rows = gray
+    for d in range(first, last + 1):
+        if d:
+            rows = ImageChops.darker(rows, ImageChops.offset(gray, -d, 0))
+    block = rows
+    for d in range(first, last + 1):
+        if d:
+            block = ImageChops.darker(block, ImageChops.offset(rows, 0, -d))
+    return block.resize((w, h), Image.Resampling.NEAREST)
+
+
+def _pdf_bilevel_threshold(img) -> Optional[int]:
+    """Grey level to cut a scanned page into black and white at, or None when
+    the page holds anything 1-bit would lose: colour (a blue signature, a
+    stamp), grey areas (shading, photos), tinted or aged paper, or pale marks
+    (pencil, a faint stamp) lighter than the ink."""
+    small = img.copy()
+    small.thumbnail((1000, 1000), Image.Resampling.BOX)
+    count = small.size[0] * small.size[1]
+    if small.mode == "RGB":
+        r, g, b = small.split()
+        spread = ImageChops.subtract(ImageChops.lighter(ImageChops.lighter(r, g), b),
+                                     ImageChops.darker(ImageChops.darker(r, g), b))
+        if sum(spread.histogram()[48:]) > count * 0.0001:
+            return None
+        small = small.convert("L")
+    hist = small.histogram()
+    paper = max(range(128, 256), key=lambda v: hist[v])
+    if paper < 215:
+        return None
+    threshold = _otsu_threshold(hist)
+    if not 60 <= threshold < paper - 20:
+        return None
+    # flat mid-grey regions (shading, photos); glyph edges are never flat
+    coarse = small.copy()
+    coarse.thumbnail((600, 600), Image.Resampling.BOX)
+    spread = ImageChops.subtract(
+        coarse.filter(ImageFilter.MaxFilter(3)).filter(ImageFilter.MaxFilter(3)),
+        coarse.filter(ImageFilter.MinFilter(3)).filter(ImageFilter.MinFilter(3)))
+    flat_mid = ImageChops.multiply(spread.point(lambda v: 255 if v < 24 else 0),
+                                   coarse.point(lambda v: 255 if 40 < v < paper - 40 else 0))
+    if flat_mid.histogram()[255] > coarse.size[0] * coarse.size[1] * 0.002:
+        return None
+    # pale strokes that do not touch ink would vanish
+    gray = img.convert("L") if img.mode != "L" else img
+    step = max(1, round(max(gray.size) / 1000))
+    dark = _pdf_min_reduce(gray, step) if step > 1 else gray
+    # one reduced pixel around the ink covers the anti-aliased glyph edges
+    ink = dark.point(lambda v: 255 if v <= threshold else 0).filter(ImageFilter.MaxFilter(3))
+    pale = dark.point(lambda v: 255 if threshold < v < paper - 25 else 0)
+    if ImageChops.subtract(pale, ink).histogram()[255] > dark.size[0] * dark.size[1] * 0.0003:
+        return None
+    return threshold
+
+
+def _pdf_encode_g4(img, size) -> Optional[Tuple[bytes, str]]:
+    """CCITT Group 4 stream of a text scan at `size`, or None. The mode tells
+    _pdf_apply_image the bit polarity Pillow's TIFF writer used."""
+    if not HAS_G4:
+        return None
+    threshold = _pdf_bilevel_threshold(img)
+    if threshold is None:
+        return None
+    gray = img.convert("L") if img.mode != "L" else img
+    if gray.size != tuple(size):
+        gray = gray.resize(tuple(size), Image.Resampling.LANCZOS, reducing_gap=3.0)
+    bw = gray.point(lambda v: 255 if v > threshold else 0, "1")
+    buf = io.BytesIO()
+    bw.save(buf, "TIFF", compression="group4", tiffinfo={278: bw.size[1]})
+    with Image.open(io.BytesIO(buf.getvalue())) as tiff:
+        offsets, counts = tiff.tag_v2.get(273), tiff.tag_v2.get(279)
+        photometric = tiff.tag_v2.get(262)
+    if not offsets or len(offsets) != 1 or photometric not in (0, 1):
+        return None
+    data = buf.getvalue()[offsets[0]:offsets[0] + counts[0]]
+    return data, ("1" if photometric == 1 else "1w")
+
+
 def _pdf_encode_job(job: dict):
     """Уменьшение и JPEG — без MuPDF, поэтому можно в пуле потоков (Pillow
     отпускает GIL на ресэмплинге и кодировании). None — оставить как было."""
@@ -3413,6 +3507,7 @@ def _pdf_encode_job(job: dict):
     img = Image.frombytes(mode, (job["w"], job["h"]), job.pop("samples"))
     if job["graphic_check"] and _pdf_looks_graphic(img):
         return None
+    bilevel = _pdf_encode_g4(img, job["bilevel"]) if job.get("bilevel") else None
     if job["gray"] and img.mode != "L":
         img = img.convert("L")
     size = (job["new_w"], job["new_h"])
@@ -3420,14 +3515,16 @@ def _pdf_encode_job(job: dict):
         img = img.resize(size, Image.Resampling.LANCZOS, reducing_gap=3.0)
     buf = io.BytesIO()
     img.save(buf, "JPEG", quality=job["quality"], optimize=True)
-    data = buf.getvalue()
+    data, mode, w, h = buf.getvalue(), img.mode, img.size[0], img.size[1]
+    if bilevel and len(bilevel[0]) < len(data):
+        data, mode, (w, h) = bilevel[0], bilevel[1], job["bilevel"]
     if len(data) >= job["old_len"] * PDF_IMG_WORTH:
         return None  # выигрыш не стоит потери качества
-    return data, img.mode, img.size[0], img.size[1]
+    return data, mode, w, h
 
 
 def _pdf_prepare_image(doc, xref: int, place: dict, target_dpi: int,
-                       quality: int, force_gray: bool) -> Optional[dict]:
+                       quality: int, force_gray: bool, bilevel: bool = False) -> Optional[dict]:
     """Решение по одному изображению и декодирование (только MuPDF-поток)."""
     meta = _pdf_image_meta(doc, xref)
     if meta is None or meta["length"] <= PDF_MIN_STREAM:
@@ -3440,9 +3537,17 @@ def _pdf_prepare_image(doc, xref: int, place: dict, target_dpi: int,
     if width < 16 or height < 16:
         return None
     sx = sy = 1.0
+    bw_size = None
     if place["w"] > 1 and place["h"] > 1:
         dpi_x = width / (place["w"] / 72.0)
         dpi_y = height / (place["h"] / 72.0)
+        # A whole-page scan dense enough for 1-bit text is decoded at up to
+        # 300 dpi; _pdf_encode_job decides between 1-bit and JPEG.
+        if (bilevel and HAS_G4 and meta["comps"] in (1, 3)
+                and place.get("cover", 0) >= PDF_SCAN_COVER
+                and min(dpi_x, dpi_y) >= PDF_BILEVEL_MIN_DPI):
+            fx, fy = (f if f < 0.95 else 1.0 for f in (PDF_BILEVEL_DPI / dpi_x, PDF_BILEVEL_DPI / dpi_y))
+            bw_size = (max(16, int(round(width * fx))), max(16, int(round(height * fy))))
         if max(dpi_x, dpi_y) > target_dpi * PDF_DOWN_TRIGGER:
             # каждая ось — к цели отдельно: растянутый скан (факс 204×98)
             # не теряет плотность по менее плотной оси
@@ -3468,7 +3573,8 @@ def _pdf_prepare_image(doc, xref: int, place: dict, target_dpi: int,
     new_h = max(16, int(round(height * sy)))
     # Грубое уменьшение кратно двум — средствами MuPDF (меньше памяти),
     # последние «меньше двух раз» — Lanczos, чтобы буквы остались чёткими.
-    ratio = min(new_w / pix.width, new_h / pix.height)
+    keep_w, keep_h = bw_size or (new_w, new_h)
+    ratio = min(keep_w / pix.width, keep_h / pix.height)
     k = 0
     while k < 4 and ratio * (2 ** (k + 1)) <= 0.5:
         k += 1
@@ -3478,6 +3584,7 @@ def _pdf_prepare_image(doc, xref: int, place: dict, target_dpi: int,
         "samples": pix.samples, "w": pix.width, "h": pix.height, "n": pix.n,
         "new_w": new_w, "new_h": new_h, "gray": gray, "quality": quality,
         "graphic_check": not meta["jpeg"], "old_len": meta["length"],
+        "bilevel": bw_size,
         # собственный ICC-профиль сохраняем, если каналы не менялись
         "keep_cs": meta["cs_val"] if meta["icc"] and not converted and not gray else "",
         "opaque_mask": meta["opaque_mask"],
@@ -3490,6 +3597,18 @@ def _pdf_apply_image(doc, xref: int, data: bytes, mode: str, w: int, h: int,
                      keep_cs: str, opaque_mask: bool = False):
     """Подмена потока на месте: все ссылки (страницы, формы) остаются."""
     doc.update_stream(xref, data, compress=0)  # снимает Filter и DecodeParms
+    if mode in ("1", "1w"):  # CCITT Group 4 from _pdf_encode_g4
+        doc.xref_set_key(xref, "Filter", "/CCITTFaxDecode")
+        doc.xref_set_key(xref, "Width", str(w))
+        doc.xref_set_key(xref, "Height", str(h))
+        doc.xref_set_key(xref, "BitsPerComponent", "1")
+        doc.xref_set_key(xref, "ColorSpace", "/DeviceGray")
+        doc.xref_set_key(xref, "Decode", "null")
+        doc.xref_set_key(xref, "DecodeParms", f"<</K -1/Columns {w}/Rows {h}"
+                         f"/BlackIs1 {'true' if mode == '1' else 'false'}>>")
+        if opaque_mask:
+            doc.xref_set_key(xref, "SMask", "null")
+        return
     doc.xref_set_key(xref, "Filter", "/DCTDecode")
     doc.xref_set_key(xref, "Width", str(w))
     doc.xref_set_key(xref, "Height", str(h))
@@ -3504,7 +3623,8 @@ def _pdf_apply_image(doc, xref: int, data: bytes, mode: str, w: int, h: int,
 
 
 def _pdf_recompress_images(doc, target_dpi: int, quality: int, force_gray: bool,
-                           threads: int = 1, progress=None, inspection=None) -> Tuple[int, int]:
+                           threads: int = 1, progress=None, inspection=None,
+                           bilevel: bool = False) -> Tuple[int, int]:
     """Пер-картиночный конвейер. Возвращает (заменено, оставлено как было).
     MuPDF-вызовы — только в этом потоке; уменьшение и кодирование уходят в
     пул, а объём пикселей «в работе» ограничен памятью офисного ПК."""
@@ -3514,7 +3634,7 @@ def _pdf_recompress_images(doc, target_dpi: int, quality: int, force_gray: bool,
         # A separate instance also works for unsaved documents used by callers.
         with fitz.open(stream=doc.tobytes(), filetype="pdf") as reader:
             return _pdf_recompress_images(doc, target_dpi, quality, force_gray,
-                                          threads, progress, reader)
+                                          threads, progress, reader, bilevel)
     plan = _pdf_collect_plan(inspection)
     inflight_limit = max(32 << 20, min(PDF_INFLIGHT_BYTES, int(available_memory() * 0.20)))
     items = sorted(plan.items(), key=lambda kv: kv[1]["page"])
@@ -3560,7 +3680,7 @@ def _pdf_recompress_images(doc, target_dpi: int, quality: int, force_gray: bool,
                 continue
             try:
                 job = _pdf_prepare_image(inspection, xref, place, target_dpi, quality,
-                                         force_gray)
+                                         force_gray, bilevel)
             except Exception as e:
                 _log_exc(f"pdf image prepare {xref}", e)
                 job = None
@@ -3589,6 +3709,20 @@ def _pdf_recompress_images(doc, target_dpi: int, quality: int, force_gray: bool,
         if pool is not None:
             pool.shutdown(wait=True, cancel_futures=True)
     return state["replaced"], state["kept"]
+
+
+def _pdf_subset_fonts(doc) -> None:
+    """Keep only the glyphs a document uses in each embedded font: Word and
+    LibreOffice exports often carry whole fonts (two thirds of the file in
+    tests). Form fields and annotations may type or show glyphs that are not
+    on the page, so such documents keep their fonts whole; so does any
+    document MuPDF cannot subset."""
+    try:
+        if doc.is_form_pdf or any(page.first_annot for page in doc):
+            return
+        doc.subset_fonts()
+    except Exception as error:
+        _log_exc("subset fonts", error)
 
 
 def _pdf_output_ok(path: str, pages_expected: int, source: str = None) -> bool:
@@ -3692,13 +3826,17 @@ def _process_pdf_once(inp: str, out: str, preset: str, dpi: int, quality: int, g
             pages_before = doc.page_count
             if not structure_only:
                 with fitz.open(inp) as inspection:
+                    # 1-bit text scans in every lossy preset; "quality"
+                    # (and custom quality 85+) keeps every grey level
                     _pdf_recompress_images(doc, rdpi, rq, use_gray,
                                            threads=max(1, int(threads or 1)),
                                            progress=lambda f: cb(0.08 + 0.72 * f),
-                                           inspection=inspection)
+                                           inspection=inspection,
+                                           bilevel=preset != "quality" and rq < 85)
                 if stop_flag.is_set():
                     return inp, False, "stopped", orig, 0
             cb(0.80)
+            _pdf_subset_fonts(doc)
             kw = dict(garbage=4, deflate=True, deflate_images=True,
                       deflate_fonts=True, use_objstms=1)
             try:
@@ -3731,13 +3869,8 @@ def _process_pdf_once(inp: str, out: str, preset: str, dpi: int, quality: int, g
             shutil.copy2(tmp, candidate)
         cb(0.95)
 
-        if not _pdf_output_ok(candidate, pages_before, inp):
-            try:
-                os.unlink(candidate)
-            except Exception:
-                pass
-            return inp, False, "err_bad_result", orig, 0
-
+        # Size first: validation renders every page twice, which is wasted
+        # on a result that is going to be dropped anyway.
         new = os.path.getsize(candidate)
         if new >= orig * PDF_FILE_WORTH:
             try:
@@ -3745,6 +3878,13 @@ def _process_pdf_once(inp: str, out: str, preset: str, dpi: int, quality: int, g
             except Exception:
                 pass
             return inp, False, "err_no_gain", orig, orig
+
+        if not _pdf_output_ok(candidate, pages_before, inp):
+            try:
+                os.unlink(candidate)
+            except Exception:
+                pass
+            return inp, False, "err_bad_result", orig, 0
         if stop_flag.is_set():
             return inp, False, "stopped", orig, 0
         os.replace(candidate, out)
@@ -3832,6 +3972,60 @@ def _same_format_family(inp: str, fmt: str) -> bool:
     if fmt == "PNG":
         return ext == ".png"
     return False
+
+
+def _has_oxipng() -> bool:
+    import importlib.util
+    try:
+        return importlib.util.find_spec("oxipng") is not None
+    except Exception:
+        return False
+
+
+HAS_OXIPNG = _has_oxipng()
+
+
+def png_worker_job(payload: dict) -> int:
+    """Worker side of optimize_png: oxipng holds the GIL for the whole run
+    (about a second for a full-page PNG), so it never runs in the window's
+    process. Writes the output only when it is smaller."""
+    import oxipng
+    data = Path(payload["input"]).read_bytes()
+    result = oxipng.optimize_from_memory(data, level=int(payload.get("level", 2)))
+    if len(result) < len(data):
+        Path(payload["output"]).write_bytes(result)
+        return len(result)
+    return len(data)
+
+
+def optimize_png(data: bytes, level: int = 2) -> bytes:
+    """Lossless PNG re-optimisation (oxipng: row filters, bit depth, palette;
+    pixels, ICC profile and DPI stay identical) in a headless worker process.
+    Any failure keeps Pillow's PNG."""
+    if not HAS_OXIPNG or len(data) < 4096:
+        return data
+    TEMP_DIR.mkdir(parents=True, exist_ok=True)
+    token = uuid.uuid4().hex
+    src, dst = TEMP_DIR / f"png_{token}_in.png", TEMP_DIR / f"png_{token}_out.png"
+    try:
+        src.write_bytes(data)
+        nexus_workers.request_pdf({"op": "png", "input": str(src), "output": str(dst),
+                                   "level": int(level)})
+        if dst.is_file():
+            better = dst.read_bytes()
+            if 0 < len(better) < len(data):
+                return better
+    except ProcessingCancelled:
+        raise
+    except Exception as error:
+        _log_exc("png optimise", error)
+    finally:
+        for path in (src, dst):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return data
 
 
 def process_image(inp: str, out: str, quality: int, max_side: int, fmt: str, smart: bool,

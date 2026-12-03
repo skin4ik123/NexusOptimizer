@@ -104,8 +104,10 @@ def _jpeg(img, quality=90, optimize=False):
     return buf.getvalue()
 
 
-def _scan_image(width, height, mode="RGB"):
-    """Page-like picture: light paper, dark 'text' strokes, some noise."""
+def _scan_image(width, height, mode="RGB", picture=True):
+    """Page-like picture: light paper, dark 'text' strokes, some noise, and by
+    default a grey photo block (as on most scanned forms), which keeps the
+    page on the JPEG path; picture=False is plain text, the 1-bit path."""
     from PIL import Image, ImageDraw
     img = Image.new("RGB", (width, height), (236, 232, 220))
     draw = ImageDraw.Draw(img)
@@ -114,6 +116,11 @@ def _scan_image(width, height, mode="RGB"):
         for col in range(0, width - 40, 37):
             draw.rectangle([col + 10, y, col + 10 + 22 + (row * col) % 9, y + 9],
                            fill=(30, 30, 34))
+    if picture:
+        box = (width // 2, height // 2, width // 2 + width // 3, height // 2 + height // 4)
+        for x in range(box[0], box[2], 4):
+            shade = 70 + (x - box[0]) * 120 // max(1, box[2] - box[0])
+            draw.rectangle([x, box[1], x + 3, box[3]], fill=(shade, shade, shade))
     noise = Image.effect_noise((width, height), 12).convert("RGB")
     img = Image.blend(img, noise, 0.04)
     return img.convert(mode) if mode != "RGB" else img
@@ -493,6 +500,137 @@ def test_original_held_for_long_stays_without_a_copy():
         assert not nexus.move_to_original(photo, patience=0.3)
         assert Path(photo).read_bytes() == b"x" * 100
         assert not os.listdir(os.path.join(d, "original")), "no stray copy in original/"
+
+
+def _text_scan_pdf(path, extra=None, decode_inverted=False):
+    """One A4 page: a 300 dpi greyscale MFP-like text scan."""
+    import io
+    from PIL import Image, ImageDraw, ImageOps
+    fitz = _fitz()
+    img = _scan_image(2480, 3508, "L", picture=False)
+    img = Image.eval(img, lambda v: 250 if v > 180 else v)  # white office paper
+    if extra:
+        img = img.convert("RGB")
+        extra(ImageDraw.Draw(img))
+    doc, a4 = _a4_doc()
+    page = doc.new_page(width=a4.width, height=a4.height)
+    xref = page.insert_image(page.rect, stream=_jpeg(img, 88))
+    if decode_inverted:
+        doc.update_stream(xref, _jpeg(ImageOps.invert(img.convert("L")), 88), compress=0)
+        doc.xref_set_key(xref, "Filter", "/DCTDecode")
+        doc.xref_set_key(xref, "ColorSpace", "/DeviceGray")
+        doc.xref_set_key(xref, "Decode", "[1 0]")
+    doc.save(path)
+    doc.close()
+    return img
+
+
+def _first_image_filter(path):
+    fitz = _fitz()
+    with fitz.open(path) as doc:
+        xref = doc[0].get_images(full=True)[0][0]
+        return doc.xref_get_key(xref, "Filter")[1], doc.xref_get_key(xref, "Width")[1]
+
+
+def test_text_scan_becomes_sharp_1bit_g4():
+    """A plain black-and-white text scan is stored as CCITT G4 at 300 dpi:
+    far smaller than a JPEG and sharper; black stays black (also for an
+    inverted /Decode source), and the text matches the original."""
+    from PIL import ImageChops
+    if not nexus.HAS_G4:
+        print("SKIP 1-bit: Pillow without libtiff")
+        return
+    with tempfile.TemporaryDirectory() as d:
+        for inverted in (False, True):
+            src, out = os.path.join(d, f"t{inverted}.pdf"), os.path.join(d, f"o{inverted}.pdf")
+            _text_scan_pdf(src, decode_inverted=inverted)
+            _i, ok, msg, orig, new = _compress(src, out, "smart")
+            assert ok, msg
+            flt, width = _first_image_filter(out)
+            assert flt == "/CCITTFaxDecode", flt
+            assert width == "2480", "1-bit text keeps 300 dpi"
+            assert new < orig * 0.4, (orig, new)
+            a = _render(src, dpi=100).point(lambda v: 255 if v > 150 else 0)
+            b = _render(out, dpi=100).point(lambda v: 255 if v > 150 else 0)
+            differ = ImageChops.difference(a, b).histogram()[255] / (a.size[0] * a.size[1])
+            assert differ < 0.01, f"inverted={inverted}: {differ:.3%} of the page differs"
+            assert sum(b.histogram()[255:]) > 0.6 * a.size[0] * a.size[1], "paper stays white"
+
+
+def test_1bit_is_refused_when_something_would_be_lost():
+    """Colour (a blue signature), grey shading, pale pencil notes, and the
+    "quality" preset all keep the page as a picture with every grey level."""
+    if not nexus.HAS_G4:
+        print("SKIP 1-bit: Pillow without libtiff")
+        return
+    cases = {
+        "blue signature": lambda dr: [dr.line((300, 3000 + k, 900, 2950 + k), fill=(20, 40, 200), width=5)
+                                       for k in (0, 12)],
+        "grey shading": lambda dr: dr.rectangle((200, 300, 2300, 700), fill=(190, 190, 190)),
+        "pale pencil": lambda dr: [dr.line((300 + k * 40, 2600, 1600 + k * 30, 2700 + k * 25),
+                                           fill=(200, 200, 200), width=3) for k in range(5)],
+    }
+    with tempfile.TemporaryDirectory() as d:
+        for name, extra in cases.items():
+            src, out = os.path.join(d, "s.pdf"), os.path.join(d, "o.pdf")
+            _text_scan_pdf(src, extra)
+            _i, ok, msg, _o, _n = _compress(src, out, "smart")
+            assert ok, f"{name}: {msg}"
+            assert _first_image_filter(out)[0] == "/DCTDecode", name
+        src, out = os.path.join(d, "q.pdf"), os.path.join(d, "qo.pdf")
+        _text_scan_pdf(src)
+        _i, ok, msg, _o, _n = _compress(src, out, "quality")
+        assert not ok or _first_image_filter(out)[0] != "/CCITTFaxDecode", "quality keeps grey"
+
+
+def test_pdf_fonts_are_subset_but_form_fonts_stay_whole():
+    """An embedded whole font shrinks to the glyphs in use with identical
+    text; a PDF with form fields keeps its fonts whole."""
+    fitz = _fitz()
+    font = fitz.Font("cjk")
+    with tempfile.TemporaryDirectory() as d:
+        for form in (False, True):
+            doc = fitz.open()
+            page = doc.new_page()
+            page.insert_font(fontname="F0", fontbuffer=font.buffer)
+            page.insert_text((72, 100), "Crew list 12 / Судовая роль", fontname="F0", fontsize=14)
+            if form:
+                widget = fitz.Widget()
+                widget.field_name, widget.field_type = "name", fitz.PDF_WIDGET_TYPE_TEXT
+                widget.rect = fitz.Rect(72, 150, 300, 170)
+                page.add_widget(widget)
+            src, out = os.path.join(d, f"f{form}.pdf"), os.path.join(d, f"o{form}.pdf")
+            doc.save(src, garbage=3, deflate=True)
+            doc.close()
+            _i, ok, msg, orig, new = _compress(src, out, "smart")
+            if form:
+                assert not ok or new > orig * 0.5, "form fonts stay whole"
+            else:
+                assert ok, msg
+                assert new < orig * 0.2, (orig, new)
+                with fitz.open(out) as res:
+                    assert "Судовая роль" in res[0].get_text()
+
+
+def test_png_reoptimised_losslessly():
+    from PIL import Image, ImageChops, ImageDraw
+    if not nexus.HAS_OXIPNG:
+        print("SKIP oxipng not installed")
+        return
+    img = Image.new("RGB", (900, 700), "white")
+    draw = ImageDraw.Draw(img)
+    for i in range(60):
+        draw.line((0, i * 12, 900, i * 9), fill=(i * 4, 90, 200 - i * 3), width=2)
+    draw.text((40, 40), "Screenshot-like PNG", fill="black")
+    with tempfile.TemporaryDirectory() as d:
+        src, out = os.path.join(d, "s.png"), os.path.join(d, "o.png")
+        img.save(src, compress_level=1)
+        _i, ok, msg, orig, new = nexus.process_image(src, out, 78, 0, "PNG", True, "balanced")
+        assert ok, msg
+        plain = len(nexus.Image.open(src).tobytes())
+        assert new < orig
+        with Image.open(out) as res:
+            assert ImageChops.difference(res.convert("RGB"), img).getbbox() is None, "pixels identical"
 
 
 def test_translations_complete():

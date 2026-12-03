@@ -140,6 +140,9 @@ def compress_image(ctx, inp, out, quality, max_side, fmt, smart, effort="balance
                         low, encoded = middle, candidate
                     else:
                         high = middle
+        if fmt == "PNG" and effort != "fast":
+            # lossless re-optimisation: 10-60 % smaller, identical pixels
+            encoded = ctx.optimize_png(encoded, 4 if effort == "smallest" else 2)
         if ctx.stop_flag.is_set():
             raise ProcessingCancelled()
         if len(encoded) >= orig * 0.98 and ctx._same_format_family(inp, fmt):

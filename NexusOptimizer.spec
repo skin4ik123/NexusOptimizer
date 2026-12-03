@@ -6,7 +6,7 @@ from PyInstaller.utils.hooks import collect_all
 
 # No "twain" here: TWAIN is called through a first-party ctypes binding, so no
 # separate package is needed (see requirements.txt).
-hiddenimports = ["pymupdf", "darkdetect",
+hiddenimports = ["pymupdf", "darkdetect", "oxipng",
                  "PIL.Image", "PIL.ImageOps", "PIL.ImageStat"]
 datas, binaries = [], []
 for pkg in ("customtkinter", "tkinterdnd2", "imageio_ffmpeg", "comtypes",

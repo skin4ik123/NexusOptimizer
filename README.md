@@ -49,7 +49,7 @@ just as much as money.
 
 | Feature | Details |
 | --- | --- |
-| **PDF compression** | A "smart" profile reads the document and picks its own settings. Every image is decided on its own: scans are brought down to the target density by the real placement on the page and encoded at a decent quality, already small JPEGs are kept unless a quality change produces a meaningful gain, 1-bit and transparent images are never touched. The OCR text layer, bookmarks, links and forms survive. |
+| **PDF compression** | A "smart" profile reads the document and picks its own settings. Every image is decided on its own: scans are brought down to the target density by the real placement on the page and encoded at a decent quality, already small JPEGs are kept unless a quality change produces a meaningful gain, 1-bit and transparent images are never touched. Plain black-and-white text scans become sharp 1-bit CCITT G4 pages at 300 dpi (about a third of a JPEG); pages with colour, grey areas or pale marks keep every grey level. Embedded fonts are reduced to the glyphs in use, except in forms. The OCR text layer, bookmarks, links and forms survive. |
 | **Photos** | Batch resize and recompress, JPEG/PNG/WebP, HEIC and AVIF from phones, ICC profiles kept, EXIF orientation applied. |
 | **Video** | H.264, H.265, AV1 and VP9 with GPU encoding — Intel QSV, NVENC, AMF or Media Foundation, detected automatically and falling back to the processor. |
 | **Scanning** | WIA and TWAIN, including the 32-bit TWAIN drivers most office MFPs install. Flatbed, document feeder and two-sided scanning with the program's own settings or in the driver's window. Pages appear as they are scanned; skewed pages are straightened, blank backs skipped; pages can be rotated without reencoding, reordered, and recovered after a crash. Suspected blank or removed pages can be restored during the session. Normal close clears temporary scans; export the pages you want to keep. A crashing driver cannot take the program down. |
@@ -75,7 +75,9 @@ Interface in Russian and English, light and dark themes following Windows.
 
 Photos offer Fast, Balanced and Maximum compression. JPEG resizing reduces
 pixels in the decoder before allocating the full image. PNG compression keeps
-transparency and never quantizes colours unless the conversion is lossless.
+transparency and never quantizes colours unless the conversion is lossless;
+Balanced and Maximum then re-optimise the PNG losslessly with oxipng (in a
+background process, so the window stays responsive).
 Animated pictures are skipped rather than losing frames.
 
 PDFs and photos accept a target size in MB (0 means no limit). The program keeps
@@ -114,9 +116,9 @@ user by default and needs no administrator rights.
 Silent install:
 
 ```powershell
-NexusOptimizer-Setup-3.11.1.exe /S
-NexusOptimizer-Setup-3.11.1.exe /S /allusers /nodesktop
-NexusOptimizer-Setup-3.11.1.exe /S /dir="C:\Apps\Nexus Optimizer" /nomenu
+NexusOptimizer-Setup-3.12.0.exe /S
+NexusOptimizer-Setup-3.12.0.exe /S /allusers /nodesktop
+NexusOptimizer-Setup-3.12.0.exe /S /dir="C:\Apps\Nexus Optimizer" /nomenu
 ```
 
 ## Building from source
