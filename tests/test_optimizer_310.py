@@ -110,7 +110,7 @@ def test_palette_greyscale_alpha_and_16bit_png_are_preserved():
         raster.save(source, compress_level=0)
         assert nx.process_image(str(source), str(output), 75, 0, "PNG", True)[1]
         with Image.open(output) as actual:
-            assert list(actual.getdata()) == list(raster.getdata())
+            assert actual.mode == raster.mode and actual.tobytes() == raster.tobytes()
         assert nx.process_image(str(source), str(root / "depth.jpg"), 75, 0, "JPEG", False)[2] == "err_bit_depth"
 
 

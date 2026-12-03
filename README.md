@@ -140,6 +140,7 @@ To run from source without building:
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\pip install -r requirements.txt
+.\.venv\Scripts\pip install --no-deps -r requirements-pymupdf.txt
 .\.venv\Scripts\python NexusPDFOptimizer.py
 ```
 

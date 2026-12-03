@@ -93,7 +93,7 @@ def test_resolve_pdf_params():
 # "the function returned OK".
 
 def _fitz():
-    import fitz
+    import pymupdf as fitz
     return fitz
 
 
