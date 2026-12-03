@@ -3280,6 +3280,7 @@ def _pdf_prepare_image(doc, xref: int, place: dict, target_dpi: int,
         dpi_y = height / (place["h"] / 72.0)
         # A whole-page scan dense enough for 1-bit text is decoded at up to
         # 300 dpi; _pdf_encode_job decides between 1-bit, layers and JPEG.
+        # (CMYK stays JPEG: its colours after conversion are not trusted)
         if (bilevel and HAS_G4 and meta["comps"] in (1, 3)
                 and place.get("cover", 0) >= PDF_SCAN_COVER
                 and min(dpi_x, dpi_y) >= PDF_BILEVEL_MIN_DPI * 0.98):  # 200 dpi scans: rounding
@@ -3373,8 +3374,9 @@ def _pdf_apply_image(doc, xref: int, data: bytes, mode: str, w: int, h: int,
 
 def _pdf_apply_layers(doc, xref: int, layers: dict):
     """The scan image object becomes a form of the same size that paints the
-    paper layer and then the ink colour through the 1-bit text mask. It stays
-    the same object, so every page and form that shows it keeps working."""
+    paper layer, the coloured ink through its mask and the black text through
+    its own. It stays the same object, so every page and form that shows it
+    keeps working."""
     def image(data, size, mode, extra=""):
         new = doc.get_new_xref()
         doc.update_object(new, f"<</Type/XObject/Subtype/Image/Width {size[0]}/Height {size[1]}"
@@ -3384,19 +3386,27 @@ def _pdf_apply_layers(doc, xref: int, layers: dict):
         doc.xref_set_key(new, "Filter", "/DCTDecode")
         return new
 
-    mw, mh = layers["mask_size"]
-    mask = doc.get_new_xref()
-    doc.update_object(mask, f"<</Type/XObject/Subtype/Image/Width {mw}/Height {mh}"
-                            f"/ImageMask true/BitsPerComponent 1>>")
-    doc.update_stream(mask, layers["mask"], compress=0)
-    doc.xref_set_key(mask, "Filter", "/CCITTFaxDecode")
-    doc.xref_set_key(mask, "DecodeParms", f"<</K -1/Columns {mw}/Rows {mh}"
-                                          f"/BlackIs1 {'true' if layers['black_is_1'] else 'false'}>>")
-    paper = image(layers["bg"], layers["bg_size"], layers["bg_mode"])
-    ink = image(layers["fg"], layers["fg_size"], layers["fg_mode"], f"/Mask {mask} 0 R")
-    doc.update_object(xref, f"<</Type/XObject/Subtype/Form/BBox[0 0 1 1]"
-                            f"/Resources<</XObject<</P {paper} 0 R/I {ink} 0 R>>>>>>")
-    doc.update_stream(xref, b"/P Do /I Do", compress=0)
+    def mask(part):
+        w, h = part["size"]
+        new = doc.get_new_xref()
+        doc.update_object(new, f"<</Type/XObject/Subtype/Image/Width {w}/Height {h}"
+                               f"/ImageMask true/BitsPerComponent 1>>")
+        doc.update_stream(new, part["data"], compress=0)
+        doc.xref_set_key(new, "Filter", "/CCITTFaxDecode")
+        doc.xref_set_key(new, "DecodeParms", f"<</K -1/Columns {w}/Rows {h}"
+                                             f"/BlackIs1 {'true' if part['black_is_1'] else 'false'}>>")
+        return new
+
+    names = {"P": image(layers["bg"], layers["bg_size"], layers["bg_mode"])}
+    content = ["/P Do"]
+    if layers["tint"]:
+        names["I"] = image(layers["fg"], layers["fg_size"], "RGB", f"/Mask {mask(layers['tint'])} 0 R")
+        content.append("/I Do")
+    names["T"] = mask(layers["text"])
+    content.append(f"q {layers['ink_level'] / 255:.3f} g /T Do Q")
+    resources = "".join(f"/{k} {v} 0 R" for k, v in names.items())
+    doc.update_object(xref, f"<</Type/XObject/Subtype/Form/BBox[0 0 1 1]/Resources<</XObject<<{resources}>>>>>>")
+    doc.update_stream(xref, " ".join(content).encode("ascii"), compress=0)
 
 
 def _pdf_recompress_images(doc, target_dpi: int, quality: int, force_gray: bool,

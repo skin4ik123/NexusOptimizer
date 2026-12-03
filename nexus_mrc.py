@@ -5,8 +5,9 @@ does:
 
 * the text: 1-bit CCITT G4 mask at up to 300 dpi, so letters stay crisp;
 * the paper: the scan with the text painted out, at about 100 dpi (JPEG);
-* the ink colour: one colour per ~1 mm block at 25 dpi (JPEG), painted
-  through the text mask, so blue stamps and signatures keep their colour.
+* black text in one grey through its mask, and coloured ink (stamps,
+  signatures, pen) through a mask of its own with one colour per ~1 mm
+  block at 25 dpi (JPEG), so black stays black and a blue stamp stays blue.
 
 Only pages that are mostly white paper are taken. Tinted or aged paper,
 photographs and anything the layers would not reproduce stay with the
@@ -28,6 +29,7 @@ MIN_PAPER_LEVEL = 200         # median paper brightness: white office paper
 MAX_PAPER_CHROMA = 18         # tinted paper stays JPEG
 MIN_PAPER_SHARE = 0.50        # at least half the page is bare paper
 MAX_PHOTO_SHARE = 0.02        # flat mid-tones (photographs, shading)
+COLOUR_CHROMA = 40            # ink this colourful is a stamp, signature or pen
 
 
 def _percentile(hist, q):
@@ -140,62 +142,95 @@ def encode(img, dpi: float, budget: int, bg_dpi: float = 100, bg_quality: int = 
     background = Image.composite(paper_full, img, _grow(ink, 2)).reduce(bg_step)
     bg_data = _jpeg(background, bg_quality)
 
-    # Ink colour from the glyph cores (edges would turn black text grey);
-    # blocks without ink take the page's mean ink colour, which keeps the
-    # tiny JPEG smooth.
-    fg_step = max(1, round(dpi / FG_DPI))
-    fg_size = (max(1, width // fg_step), max(1, height // fg_step))
-    share = ImageStat.Stat(strong).mean[0] / 255
-    if share < 0.0003:
-        foreground = Image.new(img.mode, fg_size, 0)
-    else:
-        inked = Image.composite(img, Image.new(img.mode, img.size, 0), strong)
-        mean_ink = [m / share for m in ImageStat.Stat(inked).mean]
-        cover = strong.reduce(fg_step)
+    # Black text and coloured ink (stamps, signatures, pen) get separate
+    # masks: black stays black, and a stamp's blue never mixes with the text
+    # printed under it.
+    colored = None
+    if img.mode == "RGB":
+        r, g, b = img.split()
+        chroma = ImageChops.subtract(ImageChops.lighter(ImageChops.lighter(r, g), b),
+                                     ImageChops.darker(ImageChops.darker(r, g), b))
+        # a 3 x 3 mean removes the colour fringes JPEG leaves on black
+        # letters; stamp and pen strokes keep their colour
+        tinted = chroma.filter(ImageFilter.BoxBlur(1)).point(lambda c: 255 if c > COLOUR_CHROMA else 0)
+        colored = ImageChops.darker(ink, tinted)
+        if ImageStat.Stat(colored).mean[0] / 255 < 0.00002:
+            colored = None
+    black = ink if colored is None else ImageChops.subtract(ink, colored)
+
+    # Black ink is one grey, taken from the glyph cores (edges would make it pale).
+    cores = ImageChops.darker(strong, black)
+    share = ImageStat.Stat(cores).mean[0] / 255
+    ink_level = 30
+    if share >= 0.0002:
+        ink_level = int(ImageStat.Stat(Image.composite(gray, Image.new("L", gray.size, 0), cores)).mean[0] / share)
+    ink_level = max(0, min(120, ink_level))
+
+    # Coloured ink: the mean colour of its pixels per ~1 mm block; empty
+    # blocks take the page's mean ink colour, which keeps the tiny JPEG smooth.
+    foreground, fg_data = None, b""
+    if colored is not None:
+        fg_step = max(1, round(dpi / FG_DPI))
+        cshare = ImageStat.Stat(colored).mean[0] / 255
+        inked = Image.composite(img, Image.new("RGB", img.size, 0), colored)
+        mean_ink = [m / cshare for m in ImageStat.Stat(inked).mean]
+        cover = colored.reduce(fg_step)
         bands = [ImageMath.lambda_eval(
             lambda a: (a["m"] * 255 / (a["c"] + 0.0001)) * (a["c"] > 6) + a["i"] * (a["c"] <= 6),
             m=band, c=cover, i=mean).convert("L")
             for band, mean in zip(inked.reduce(fg_step).split(), mean_ink)]
-        foreground = Image.merge(img.mode, bands) if len(bands) > 1 else bands[0]
-    fg_data = _jpeg(foreground, fg_quality)
+        foreground = Image.merge("RGB", bands)
+        fg_data = _jpeg(foreground, fg_quality)
 
-    # Text mask: the highest resolution within the budget.
+    # Masks: the highest resolution within the budget.
+    def mask_at(source, mask_dpi):
+        if mask_dpi >= dpi * 0.98:
+            scaled = source
+        else:
+            size = (max(16, round(width * mask_dpi / dpi)), max(16, round(height * mask_dpi / dpi)))
+            scaled = source.resize(size, Image.Resampling.BOX).point(lambda v: 255 if v >= 112 else 0)
+        bw = scaled.point(lambda v: 0 if v else 255, "1")   # ink is black (0)
+        return bw, g4_stream(bw)
+
     chosen = None
     for mask_dpi in MASK_DPIS:
         if mask_dpi > dpi * 1.02:
             continue
-        if mask_dpi >= dpi * 0.98:
-            scaled = ink
-        else:
-            size = (max(16, round(width * mask_dpi / dpi)), max(16, round(height * mask_dpi / dpi)))
-            scaled = ink.resize(size, Image.Resampling.BOX).point(lambda v: 255 if v >= 112 else 0)
-        bw = scaled.point(lambda v: 0 if v else 255, "1")   # ink is black (0)
-        stream = g4_stream(bw)
-        if stream is None:
+        text = mask_at(black, mask_dpi)
+        tint = mask_at(colored, mask_dpi) if colored is not None else None
+        if text[1] is None or (tint is not None and tint[1] is None):
             return None
-        chosen = (bw, stream)
-        if len(stream[0]) + len(bg_data) + len(fg_data) <= budget:
+        total = len(text[1][0]) + (len(tint[1][0]) if tint else 0) + len(bg_data) + len(fg_data)
+        chosen = (text, tint, total)
+        if total <= budget:
             break
     if chosen is None:
         return None
-    bw, (mask_data, black_is_1) = chosen
+    text, tint, total = chosen
 
     # What a viewer shows, at reading size, against the scan.
-    coverage = bw.convert("L").resize(view.size, Image.Resampling.BOX)   # 255 = paper
-    shown = Image.composite(background.convert("L").resize(view.size, Image.Resampling.BILINEAR),
-                            foreground.convert("L").resize(view.size, Image.Resampling.BILINEAR),
-                            coverage)
+    def cover_of(bw):
+        return ImageChops.invert(bw.convert("L").resize(view.size, Image.Resampling.BOX))   # 255 = ink
+    shown = background.convert("L").resize(view.size, Image.Resampling.BILINEAR)
+    if tint is not None:
+        shown = Image.composite(foreground.convert("L").resize(view.size, Image.Resampling.BILINEAR), shown,
+                                cover_of(tint[0]))
+    shown = Image.composite(Image.new("L", view.size, ink_level), shown, cover_of(text[0]))
     mean, peak = _diff_stats(shown, view)
     if compare_jpeg is not None:
         with Image.open(io.BytesIO(compare_jpeg)) as other:
             other.draft("L", view.size)
             other = other.convert("L").resize(view.size, Image.Resampling.BOX)
         other_mean, other_peak = _diff_stats(other, view)
-        if mean > other_mean + 0.3 or peak > other_peak + 12:
+        # 5 %: shrinking both to reading size shifts letter edges by a fraction
+        # of a pixel, which is noise rather than a difference anyone sees
+        if mean > other_mean * 1.05 + 0.3 or peak > other_peak + 12:
             return None
     return {
-        "mask": mask_data, "mask_size": bw.size, "black_is_1": black_is_1,
+        "text": {"data": text[1][0], "size": text[0].size, "black_is_1": text[1][1]},
+        "ink_level": ink_level,
+        "tint": None if tint is None else {"data": tint[1][0], "size": tint[0].size, "black_is_1": tint[1][1]},
+        "fg": fg_data, "fg_size": foreground.size if foreground else None,
         "bg": bg_data, "bg_size": background.size, "bg_mode": background.mode,
-        "fg": fg_data, "fg_size": foreground.size, "fg_mode": foreground.mode,
-        "bytes": len(mask_data) + len(bg_data) + len(fg_data),
+        "bytes": total,
     }

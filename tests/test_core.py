@@ -620,14 +620,17 @@ def _office_scan_pdf(path, paper=(247, 247, 245), stamp=True):
 
 
 def _text_masks(path) -> list:
-    """1-bit text masks of page 1: the ink-colour layer paints through them."""
+    """1-bit masks of page 1: the black text painted as a stencil, and the
+    mask the coloured-ink layer paints through. (xref, width, filter)."""
     fitz = _fitz()
     with fitz.open(path) as doc:
         found = []
         for x in doc[0].get_images(full=True):
+            candidates = [x[0]]
             kind, value = doc.xref_get_key(x[0], "Mask")
             if kind == "xref":
-                mask = int(value.split()[0])
+                candidates.append(int(value.split()[0]))
+            for mask in candidates:
                 if doc.xref_get_key(mask, "ImageMask")[1] == "true":
                     found.append((mask, int(doc.xref_get_key(mask, "Width")[1]),
                                   doc.xref_get_key(mask, "Filter")[1]))
