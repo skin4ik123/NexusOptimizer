@@ -228,19 +228,26 @@ class SectionCore:
         targets = [p for p in self.files if p in self._selected]
         if not targets:
             return
-        for path in targets:
-            self._forget(path)
+        self._forget_many(targets)
         self.ui_files_removed(targets)
         self.ui_count_changed()
 
     def clear_files(self):
         gone = list(self.files)
-        for path in gone:
-            self._forget(path)
-        self.files.clear()
+        self._forget_many(gone)
         self._selected.clear()
         self.ui_files_removed(gone)
         self.ui_count_changed()
+
+    def _forget_many(self, paths):
+        """_forget for many paths in one pass (10 000 files: no quadratic list.remove)."""
+        gone = set(paths)
+        for path in gone:
+            self._sizes.pop(path, None)
+            self._added_seq.pop(path, None)
+            self._states.pop(path, None)
+            self._selected.discard(path)
+        self.files[:] = [p for p in self.files if p not in gone]
 
     def _forget(self, path):
         self._sizes.pop(path, None)

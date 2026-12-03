@@ -104,7 +104,7 @@ jobs:
           }
           $scanRoot = Join-Path $env:LOCALAPPDATA 'NexusOptimizer/ScanSession'
           if (@(Get-ChildItem $scanRoot -Directory -ErrorAction SilentlyContinue).Count) { throw 'Installed GUI left scan session after normal close' }
-          if (Test-Path (Join-Path $env:APPDATA 'NexusOptimizer/history.json')) { throw 'Installed GUI left session history' }
+          if (-not (Test-Path (Join-Path $env:APPDATA 'NexusOptimizer/history.json'))) { throw 'Installed GUI lost the history of operations' }
           if ((Get-FileHash (Join-Path $sessionRoot 'exported.png')).Hash -ne $exportHash) { throw 'Installed GUI damaged external export' }
           Write-Host 'Installed scan-session cleanup and external export verified'
           $installer = New-Object -ComObject WindowsInstaller.Installer

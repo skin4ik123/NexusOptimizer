@@ -512,6 +512,8 @@ class InfoBar(QFrame):
         self.setGraphicsEffect(self._effect)
         self._fade = QPropertyAnimation(self._effect, b"opacity", self)
         self._fade.setDuration(180)
+        self._closing = False
+        self._fade.finished.connect(self._faded)
 
     def show_animated(self):
         self.show()
@@ -521,17 +523,22 @@ class InfoBar(QFrame):
         self._fade.start()
 
     def dismiss(self):
+        if self._closing or self.isHidden():
+            return
+        self._closing = True
         if not self.isVisible():
+            # its page is not on screen (another section is shown): no fade to
+            # watch, and waiting for one left the toast up for good
+            self._done()
             return
         self._fade.stop()
         self._fade.setStartValue(self._effect.opacity())
         self._fade.setEndValue(0.0)
-        try:
-            self._fade.finished.disconnect()
-        except (RuntimeError, TypeError):
-            pass
-        self._fade.finished.connect(self._done)
         self._fade.start()
+
+    def _faded(self):
+        if self._closing:
+            self._done()
 
     def _done(self):
         self.hide()
@@ -649,11 +656,11 @@ class FileListModel(QAbstractListModel):
     def set_paths(self, paths):
         self.beginResetModel()
         self.paths = list(paths)
+        keep = set(self.paths)
         for path in self.paths:
             self.info.setdefault(path, {"state": "new"})
-        for path in list(self.info):
-            if path not in self.paths:
-                self.info.pop(path, None)
+        for path in [p for p in self.info if p not in keep]:
+            self.info.pop(path, None)
         self.endResetModel()
 
     def append(self, paths):
@@ -667,6 +674,14 @@ class FileListModel(QAbstractListModel):
 
     def remove(self, paths):
         gone = set(paths)
+        if len(gone) > 64:
+            # many rows: one reset instead of a signal (and a list shift) per row
+            self.beginResetModel()
+            self.paths = [p for p in self.paths if p not in gone]
+            for path in gone:
+                self.info.pop(path, None)
+            self.endResetModel()
+            return
         for row in range(len(self.paths) - 1, -1, -1):
             if self.paths[row] in gone:
                 self.beginRemoveRows(QModelIndex(), row, row)

@@ -49,16 +49,16 @@ just as much as money.
 
 | Feature | Details |
 | --- | --- |
-| **PDF compression** | A "smart" profile reads the document and picks its own settings. Every image is decided on its own: scans are brought down to the target density by the real placement on the page and encoded at a decent quality, already small JPEGs are kept unless a quality change produces a meaningful gain, 1-bit and transparent images are never touched. Plain black-and-white text scans become sharp 1-bit CCITT G4 pages at 300 dpi (about a third of a JPEG); pages with colour, grey areas or pale marks keep every grey level. Embedded fonts are reduced to the glyphs in use, except in forms. The OCR text layer, bookmarks, links and forms survive. |
+| **PDF compression** | A "smart" profile reads the document and picks its own settings. Every image is decided on its own: scans are brought down to the target density by the real placement on the page and encoded at a decent quality, already small JPEGs are kept unless a quality change produces a meaningful gain, 1-bit and transparent images are never touched. A document scanned on white paper is stored in layers, as office scanners' "high compression PDF" does: the text as a crisp 1-bit layer at up to 300 dpi, the paper as a light background, and coloured ink (stamps, signatures) through a mask of its own — about 80–100 KB per A4 page, with sharper letters than a JPEG of three times the size. Plain black-and-white text scans become 1-bit CCITT G4 pages. Every layered page is checked against the scan; tinted paper, photographs and shading keep every grey level as a JPEG. Embedded fonts are reduced to the glyphs in use, except in forms. The OCR text layer, bookmarks, links and forms survive. |
 | **Photos** | Batch resize and recompress, JPEG/PNG/WebP, HEIC and AVIF from phones, ICC profiles kept, EXIF orientation applied. |
 | **Video** | H.264, H.265, AV1 and VP9 with GPU encoding — Intel QSV, NVENC, AMF or Media Foundation, detected automatically and falling back to the processor. |
 | **Scanning** | WIA and TWAIN, including the 32-bit TWAIN drivers most office MFPs install. Flatbed, document feeder and two-sided scanning with the program's own settings or in the driver's window. Pages appear as they are scanned; skewed pages are straightened, blank backs skipped; pages can be rotated without reencoding, reordered, and recovered after a crash. Suspected blank or removed pages can be restored during the session. Normal close clears temporary scans; export the pages you want to keep. A crashing driver cannot take the program down. |
 | **Explorer menu** | "Compress with Nexus Optimizer" on files and folders, plus a "Send to" shortcut that keeps working on Windows 11 24H2. |
 | **Originals preserved** | No code path deletes a source file before the result is confirmed written. |
 | **Folders, not just files** | Drop a folder, optionally recurse, choose where results go and how they are named. |
-| **History** | Session runs recorded with actual sizes and separate counts for compressed, unchanged and failed files. Cleared on normal close. |
+| **History** | Every run recorded with actual sizes and separate counts for compressed, unchanged and failed files, kept across sessions until you clear it. |
 
-Interface in Russian and English, light and dark themes following Windows.
+A Windows 11-style interface (Qt) that runs on Windows 10 as well; Russian and English, light and dark themes following Windows.
 
 <table>
 <tr>

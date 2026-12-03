@@ -594,13 +594,13 @@ def _office_scan_pdf(path, paper=(247, 247, 245), stamp=True):
     fitz = _fitz()
     doc, a4 = _a4_doc()
     page = doc.new_page(width=a4.width, height=a4.height)
-    text = ("CREW LIST  M/V EVORA  voyage 2026-41  port of arrival Cartagena. "
-            "Name, rank, nationality, date and place of birth, passport number. ") * 9
+    text = ("INVENTORY LIST  unit 12  sample warehouse, section B. "
+            "Item, type, origin, date and place of issue, document number. ") * 9
     page.insert_textbox(fitz.Rect(50, 60, a4.width - 50, 380), text, fontsize=10)
     for row in range(14):
         y = 400 + row * 24
         page.draw_line(fitz.Point(50, y), fitz.Point(a4.width - 50, y))
-        page.insert_text((56, y + 16), f"{row + 1:2d}  SEAMAN {row:02d}   AB   PHL   1990-0{row % 9 + 1}-12   P{4470120 + row}",
+        page.insert_text((56, y + 16), f"{row + 1:2d}  ITEM {row:02d}   A1   XYZ   1990-0{row % 9 + 1}-12   N{4470120 + row}",
                          fontsize=9)
     pix = page.get_pixmap(dpi=300)
     doc.close()

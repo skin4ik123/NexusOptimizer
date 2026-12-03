@@ -277,15 +277,24 @@ class RecoveryDialog(_FittedDialog):
     def selected(self):
         return [path for path, row in self.rows.items() if row["box"].isChecked()]
 
+    def _busy(self) -> bool:
+        """One recovery operation at a time, and none while the section works."""
+        section = self.section
+        if section._recovery_busy or section.is_running or section._edit_busy:
+            section.show_toast(t("other_task_running"), "warn")
+            return True
+        return False
+
+    def set_busy(self, busy: bool):
+        self.section._recovery_busy = busy
+        self.restore_button.setEnabled(not busy)
+        self.save_button.setEnabled(not busy)
+
     def _restore(self):
         paths = self.selected()
-        if not paths:
+        if not paths or self._busy():
             return
-        if self.section.is_running:
-            self.section.show_toast(t("other_task_running"), "warn")
-            return
-        self.restore_button.setEnabled(False)
-        self.section._recovery_busy = True
+        self.set_busy(True)
         section = self.section
 
         def work():
@@ -295,13 +304,12 @@ class RecoveryDialog(_FittedDialog):
 
     def _save(self):
         paths = self.selected()
-        if not paths:
+        if not paths or self._busy():
             return
         folder = QFileDialog.getExistingDirectory(self, t("save_raw"))
-        if not folder:
+        if not folder or self._busy():
             return
-        self.save_button.setEnabled(False)
-        self.section._recovery_busy = True
+        self.set_busy(True)
         section = self.section
 
         def work():

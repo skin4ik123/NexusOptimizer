@@ -282,12 +282,13 @@ class HistoryPage(ScrollPage):
             if item.widget():
                 item.widget().deleteLater()
         hist = core.load_json(core.HISTORY_FILE, [])
-        rows = [x for x in (hist if isinstance(hist, list) else [])[:200] if isinstance(x, dict)]
-        saved_mb = sum(float(x.get("saved_mb") or 0) for x in rows)
-        files = sum(core.safe_int(x.get("count"), 0) for x in rows)
+        every = [x for x in (hist if isinstance(hist, list) else []) if isinstance(x, dict)]
+        rows = every[:200]   # the newest are listed; the totals count every kept operation
+        saved_mb = sum(float(x.get("saved_mb") or 0) for x in every)
+        files = sum(core.safe_int(x.get("count"), 0) for x in every)
         self._stats[0].setText(core.human_size(saved_mb * 1048576))
         self._stats[1].setText(str(files))
-        self._stats[2].setText(str(len(rows)))
+        self._stats[2].setText(str(len(every)))
         today = datetime.now().strftime("%d.%m")
         yesterday = (datetime.now() - timedelta(days=1)).strftime("%d.%m")
         last_day = None

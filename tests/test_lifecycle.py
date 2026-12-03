@@ -28,7 +28,6 @@ def scenario(name, root):
         qh.close(app, window)
         assert not nx.ScanSessionStore.DIR.exists(), "Scan session remained"
         assert not nx.TEMP_DIR.exists(), "Temporary output remained"
-        assert not nx.HISTORY_FILE.exists(), "Session history remained"
 
     def screenshot(app, widget, label):
         folder = os.environ.get("NEXUS_VERIFY_SCREENSHOTS")
@@ -63,7 +62,14 @@ def scenario(name, root):
     nx.ScanSessionStore.prepare()
     if name == "reopen":
         assert nx.ScanSessionStore.load() == []
+        kept = [x.get("mode") for x in nx.load_json(nx.HISTORY_FILE, [])]
+        assert "Image" in kept, f"the previous session's history of operations is kept: {kept}"
+        # closed on a monitor left of the main one: Tk-style "+-1800" must not stop the start
+        settings = nx.load_settings()
+        settings["window_geo"] = {"main": "1180x780+-1800+-40"}
+        nx.save_settings(settings)
         app, window = qh.start(nx)
+        visible_controls(app, window)
         assert qh.section(app, window, "pdf").files == []
         assert qh.section(app, window, "img").files == []
         assert qh.section(app, window, "scan").pages == []
@@ -190,6 +196,7 @@ def scenario(name, root):
     candidate.__enter__()
     Path(candidate.path).write_bytes(b"incomplete")
     close(app, window)
+    assert [x.get("mode") for x in nx.load_json(nx.HISTORY_FILE, [])] == ["Image"], "history kept after close"
     assert not Path(candidate.path).exists(), "A candidate on the destination volume remained"
     assert not (root / "unfinished.pdf").exists()
     assert source.read_bytes() == source_bytes and pdf.read_bytes() == pdf_bytes

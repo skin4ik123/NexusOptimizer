@@ -93,7 +93,7 @@ def main(executable):
             # A document with a blue stamp becomes layers (nexus_mrc in the bundle).
             with nx.fitz.open() as document:
                 page = document.new_page(width=595, height=842)
-                page.insert_textbox(nx.fitz.Rect(50, 60, 545, 780), "Crew list, M/V EVORA, voyage 41. " * 90, fontsize=10)
+                page.insert_textbox(nx.fitz.Rect(50, 60, 545, 780), "Sample document, unit 41, section B. " * 90, fontsize=10)
                 pix = page.get_pixmap(dpi=300)
             office = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
             ImageDraw.Draw(office).ellipse((1500, 2700, 1940, 3140), outline=(40, 70, 175), width=12)

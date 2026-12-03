@@ -148,7 +148,7 @@ class FileSection(Page, SectionCore):
         hint = w.label(t("drop_strip"), "tertiary")
         card.layout().addWidget(hint)
         self.list = w.FileListView(t("empty_files_hint"))
-        self.list.setMinimumHeight(150)
+        self.list.setMinimumHeight(96)   # gives way first when the window is short
         self.list.selectionModel().selectionChanged.connect(self._sync_selection)
         card.layout().addWidget(self.list, 1)
         self.body.addWidget(card, 1)

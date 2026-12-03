@@ -1601,7 +1601,7 @@ def probe_hw_encoder(enc: str) -> bool:
     except Exception as e:
         _log_exc(f"hw probe {enc}", e)
         return False
-    with _HW_PROBE_LOCK:
+    with _HW_PROBE_LOCK, SETTINGS_LOCK:   # reload, change and save as one step
         s = load_settings()
         cache = s.get("hw_probe") or {}
         if cache.get("fp") != fp:
@@ -1834,7 +1834,26 @@ def save_json(path: Path, data):
         _log_exc("save_json", error)
 
 
+# One reader-modifier-writer of settings.json at a time inside the program:
+# the window, the scanner and the hardware-encoder probe all keep settings in
+# the same file, and an unguarded load-modify-save of one could undo another's.
+SETTINGS_LOCK = threading.RLock()
+
+
 def load_settings() -> dict:
+    with SETTINGS_LOCK:
+        return _load_settings()
+
+
+def update_settings(changes: dict) -> None:
+    """Change a few keys without losing what another thread just saved."""
+    with SETTINGS_LOCK:
+        settings = _load_settings()
+        settings.update(changes)
+        save_settings(settings)
+
+
+def _load_settings() -> dict:
     defaults = {
         "theme": "System", "lang": "ru", "last_dir": "", "window_geo": {},
         "sound": True, "last_section": "pdf",
@@ -1895,7 +1914,11 @@ def load_settings() -> dict:
 
 
 def save_settings(data: dict):
-    save_json(SETTINGS_FILE, data)
+    with SETTINGS_LOCK:
+        save_json(SETTINGS_FILE, data)
+
+
+HISTORY_KEEP = 1000   # operations kept across sessions (a few hundred KB)
 
 
 def add_history(entry: dict):
@@ -1906,7 +1929,7 @@ def add_history(entry: dict):
         if "names" not in entry:
             entry["names"] = []
         hist.insert(0, entry)
-        save_json(HISTORY_FILE, hist[:80])
+        save_json(HISTORY_FILE, hist[:HISTORY_KEEP])
 
 
 def cleanup_temp():
@@ -3310,8 +3333,10 @@ def _pdf_prepare_image(doc, xref: int, place: dict, target_dpi: int,
             scan_keys = {
                 "bw_dpi": min(dpi_x * fx, dpi_y * fy),
                 "budget": _pdf_page_budget(quality, place),
-                # layers need square pixels (a fax at 204 x 98 dpi stays 1-bit or JPEG)
-                "layers": abs(dpi_x - dpi_y) <= 0.03 * max(dpi_x, dpi_y),
+                # layers need square pixels (a fax at 204 x 98 dpi stays 1-bit or JPEG);
+                # an image under optional content (/OC: hidden, print-only) stays an image
+                "layers": (abs(dpi_x - dpi_y) <= 0.03 * max(dpi_x, dpi_y)
+                           and doc.xref_get_key(xref, "OC")[0] == "null"),
                 "bg_dpi": max(60.0, min(100.0, target_dpi * 0.77)),
                 "bg_quality": max(35, min(55, quality - 18)),
             }
@@ -3365,7 +3390,7 @@ def _pdf_apply_image(doc, xref: int, data: bytes, mode: str, w: int, h: int,
                      keep_cs: str, opaque_mask: bool = False):
     """Подмена потока на месте: все ссылки (страницы, формы) остаются."""
     if mode == "mrc":
-        _pdf_apply_layers(doc, xref, data)
+        _pdf_apply_layers(doc, xref, data, keep_cs)
         return
     doc.update_stream(xref, data, compress=0)  # снимает Filter и DecodeParms
     if mode in ("1", "1w"):  # CCITT Group 4 from _pdf_encode_g4
@@ -3393,11 +3418,12 @@ def _pdf_apply_image(doc, xref: int, data: bytes, mode: str, w: int, h: int,
         doc.xref_set_key(xref, "SMask", "null")
 
 
-def _pdf_apply_layers(doc, xref: int, layers: dict):
+def _pdf_apply_layers(doc, xref: int, layers: dict, keep_cs: str = ""):
     """The scan image object becomes a form of the same size that paints the
     paper layer, the coloured ink through its mask and the black text through
     its own. It stays the same object, so every page and form that shows it
-    keeps working."""
+    keeps working. The scan's own ICC colour space (keep_cs) carries over to
+    the paper and ink layers, whose pixels are in that space."""
     def image(data, size, mode, extra=""):
         new = doc.get_new_xref()
         doc.update_object(new, f"<</Type/XObject/Subtype/Image/Width {size[0]}/Height {size[1]}"
@@ -3405,6 +3431,8 @@ def _pdf_apply_layers(doc, xref: int, layers: dict):
                                f"/Interpolate true{extra}>>")
         doc.update_stream(new, data, compress=0)
         doc.xref_set_key(new, "Filter", "/DCTDecode")
+        if keep_cs:
+            doc.xref_set_key(new, "ColorSpace", keep_cs)
         return new
 
     def mask(part):

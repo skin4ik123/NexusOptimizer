@@ -29,6 +29,22 @@ A new interface in the Windows 11 style. Everything the program did before works
 - Page selection works like Explorer: click, Ctrl, Shift, Ctrl+A, the round check mark; a click on empty space clears it.
 - Dragging pages out to Explorer, mail or a messenger (as PDF or JPG) and dropping them back to reorder work as before.
 
+## History
+
+- The history of operations is now kept across sessions (up to 1000 operations) until you clear it on the History page; the totals count every kept operation. Closing still clears the lists and temporary scans.
+
+## Fixes
+
+- "Open folder" in notifications opens the folder again (it did nothing).
+- The program starts when it was last closed on a monitor left of or above the main one (a negative window position stopped the start).
+- Windows and dialogs fit small screens (1024 × 768, or 1366 × 768 at 125 %); a short window shrinks the file list instead of squashing input fields.
+- Settings are no longer lost when Windows briefly locks settings.json (antivirus, another thread reading it).
+- A notification shown on a page that is not on screen goes away on time.
+- DPI fields are labelled for photos and the background; the scanner log tells what the saved PDF holds ("text 300 dpi, background 100 dpi").
+- Long switch labels in the scanner column wrap instead of being cut; the drag-out format shows "PDF" in full.
+- Scanner: restoring an original waits for a running rotation; the recovery window runs one operation at a time.
+- Clearing or shrinking a list of thousands of files is instant.
+
 ## Changes in detail
 
 - The PDF file name template, the photo template and the scanner's compression quality keep their values exactly as in 3.12.

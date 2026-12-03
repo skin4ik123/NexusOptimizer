@@ -217,6 +217,7 @@ QLineEdit, QSpinBox, QPlainTextEdit, QTextEdit {{
     background: {p.control}; border: 1px solid {p.control_border}; border-bottom: 1px solid {p.control_bottom};
     border-radius: 4px; padding: 5px 8px; selection-background-color: {p.accent}; selection-color: {p.on_accent};
 }}
+QLineEdit, QSpinBox {{ min-height: 20px; }}  /* a short window shrinks the file list, never the fields */
 QLineEdit:hover, QSpinBox:hover {{ background: {p.control_hover}; }}
 QLineEdit:focus, QSpinBox:focus {{ border-bottom: 2px solid {p.accent}; padding-bottom: 4px; background: {p.layer}; }}
 QLineEdit:disabled {{ color: {p.disabled}; }}

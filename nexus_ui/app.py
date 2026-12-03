@@ -174,9 +174,9 @@ class MainWindow(QWidget, TaskHost):
         if animate:
             self._entrance(page)
         if name in ("pdf", "img", "vid", "scan", "hist"):
-            settings = core.load_settings()
-            settings["last_section"] = name
-            core.save_settings(settings)
+            # remembered in memory and written on close: a click between
+            # sections must never wait on settings.json
+            self._last_section = name
 
     def _entrance(self, page):
         effect = QGraphicsOpacityEffect(page)
@@ -334,11 +334,18 @@ class MainWindow(QWidget, TaskHost):
         screen = QGuiApplication.primaryScreen()
         width, height, x, y = 1180, 780, None, None
         if isinstance(geo, str):
-            match = re.fullmatch(r"(\d+)x(\d+)([+-]-?\d+)([+-]-?\d+)", geo)
-            if match:
-                width, height = int(match.group(1)), int(match.group(2))
-                x, y = int(match.group(3)), int(match.group(4))
-                screen = QGuiApplication.screenAt(QPoint(x + 40, y + 20)) or screen
+            # "WxH+X+Y" as Tk writes it; a monitor left of or above the main one
+            # gives "+-1800", which int() refuses
+            match = re.fullmatch(r"(\d+)x(\d+)([+-]{1,2}\d+)([+-]{1,2}\d+)", geo.strip())
+            try:
+                if match:
+                    def offset(text):
+                        return int(text.replace("+-", "-").replace("-+", "-").lstrip("+"))
+                    width, height = int(match.group(1)), int(match.group(2))
+                    x, y = offset(match.group(3)), offset(match.group(4))
+                    screen = QGuiApplication.screenAt(QPoint(x + 40, y + 20)) or screen
+            except ValueError:
+                width, height, x, y = 1180, 780, None, None
         area = screen.availableGeometry()
         wanted = getattr(self, "_wanted_minimum", None) or (self.minimumWidth(), self.minimumHeight())
         self._wanted_minimum = wanted
@@ -369,6 +376,8 @@ class MainWindow(QWidget, TaskHost):
         geos = settings.get("window_geo") if isinstance(settings.get("window_geo"), dict) else {}
         geos["main"] = f"{rect.width()}x{rect.height()}+{rect.x()}+{rect.y()}"
         settings["window_geo"] = geos
+        if getattr(self, "_last_section", None):
+            settings["last_section"] = self._last_section
         core.save_settings(settings)
 
     def resizeEvent(self, event):
@@ -406,8 +415,7 @@ class MainWindow(QWidget, TaskHost):
             return
         try:
             core.ScanSessionStore.clear()
-            with core.history_lock:
-                core.unlink_owned(core.HISTORY_FILE)
+            # the history of operations stays (History page, "Clear history")
             core.cleanup_stage_journal(core.TEMP_DIR)
             core.remove_owned_tree(core.TEMP_DIR)
         except OSError as error:

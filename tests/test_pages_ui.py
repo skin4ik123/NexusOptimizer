@@ -308,6 +308,11 @@ def scenario(name, root):
             sec.toasts.current.action_button.click()
             settle(0.2)
             assert opened and Path(opened[0]).resolve() == out.parent.resolve(), f"Open folder opened {opened}"
+            # a toast whose page is not shown still goes away when its time is up
+            sec.toast("done while away")
+            qh.section(app, window, "img")
+            sec.toasts.current.dismiss()
+            assert qh.pump(app, lambda: sec.toasts.current is None, 3), "a toast on a hidden page stayed"
 
         elif name == "big-list":
             sec = qh.section(app, window, "img")

@@ -134,7 +134,7 @@ with fitz.open() as doc:
     widget = fitz.Widget()
     widget.field_name, widget.field_type = "vessel", fitz.PDF_WIDGET_TYPE_TEXT
     widget.rect = fitz.Rect(60, 100, 300, 120)
-    widget.field_value = "EVORA"
+    widget.field_value = "SAMPLE"
     page.add_widget(widget)
     page.insert_image(fitz.Rect(60, 150, 540, 600), stream=jpeg(photo(9, (2200, 2000)), 96))
     doc.save(form)
@@ -294,7 +294,7 @@ try:
     check("pdf fonts subset in a Word-like PDF", ok and os.path.getsize(word_out) < os.path.getsize(word) * 0.3, (states, os.path.getsize(word_out)))
     with fitz.open(form_out) as doc:
         values = [w.field_value for w in doc[0].widgets()]
-    check("pdf form keeps its field", values == ["EVORA"], values)
+    check("pdf form keeps its field", values == ["SAMPLE"], values)
     merged = root / "merged.pdf"
     sec.save_file_dialog = lambda title, name: str(merged)
     sec.clear_files()

@@ -1149,7 +1149,9 @@ class ScanSection(Page, SectionCore):
         self.pages_changed()
 
     def restore_original(self):
-        if self.is_running:
+        # not while a rotation is still writing page files (it ends with
+        # apply_rotation, which would clear that guard)
+        if self.is_running or not self.can_edit_pages():
             return
         selection = self.selected_pages()
         if not selection:
@@ -1450,7 +1452,7 @@ class ScanSection(Page, SectionCore):
             try:
                 if window is not None and window.isVisible():
                     window.refresh()
-                    window.restore_button.setEnabled(True)
+                    window.set_busy(False)
             except RuntimeError:
                 pass
         elif kind == "recovery_saved":
@@ -1459,7 +1461,7 @@ class ScanSection(Page, SectionCore):
             window = self._recovery_window
             try:
                 if window is not None and window.isVisible():
-                    window.save_button.setEnabled(True)
+                    window.set_busy(False)
             except RuntimeError:
                 pass
 
