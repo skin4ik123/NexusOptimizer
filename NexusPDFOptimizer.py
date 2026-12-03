@@ -61,7 +61,7 @@ from nexus_recovery import RecoveryWindow
 _PDF_WORKER_MODE = "--nexus-pdf-worker" in sys.argv
 
 APP_NAME = "Nexus Optimizer"
-APP_VERSION = "3.11.0"
+APP_VERSION = "3.11.1"
 APP_AUTHOR = "Artur Yurchuk"
 APP_CREDIT = f"Crafted by {APP_AUTHOR}"
 
@@ -818,6 +818,63 @@ try:
     import customtkinter as ctk
 except ImportError:
     _die("Не установлен customtkinter:  pip install customtkinter")
+
+
+def _tune_customtkinter():
+    """Two customtkinter 5.2 behaviours that froze the window.
+
+    1. CTkScrollbar and CTkOptionMenu call update_idletasks() at the end of
+       every redraw. That flushes layout and drawing of the whole window, so
+       each new list row (the scrollbar redraws as the list grows) and each
+       DPI rescale paid for a full relayout. Tk redraws the canvas at idle
+       time anyway, in the same frame.
+    2. The DPI tracker rescales every widget as soon as the window centre
+       crosses onto a monitor with another scale, in the middle of a drag,
+       and again each time it crosses back. While a mouse button is held the
+       window keeps its current scale; it rescales once, where it is dropped.
+    """
+    def without_idle_flush(cls):
+        draw = cls._draw
+
+        def _draw(self, no_color_updates=False):
+            canvas = self._canvas
+            canvas.update_idletasks = _noop
+            try:
+                return draw(self, no_color_updates)
+            finally:
+                del canvas.update_idletasks
+        cls._draw = _draw
+
+    def _noop():
+        return None
+
+    try:
+        without_idle_flush(ctk.CTkScrollbar)
+        without_idle_flush(ctk.CTkOptionMenu)
+    except Exception as error:
+        _log_exc("ctk idle flush patch", error)
+
+    if os.name != "nt":
+        return
+    try:
+        from customtkinter.windows.widgets.scaling.scaling_tracker import ScalingTracker
+        user32 = ctypes.windll.user32
+        detect = ScalingTracker.get_window_dpi_scaling.__func__
+
+        def get_window_dpi_scaling(cls, window):
+            known = cls.window_dpi_scaling_dict.get(window)
+            if known is not None:
+                # GetAsyncKeyState reads physical buttons; honour swapped ones
+                button = 0x02 if user32.GetSystemMetrics(23) else 0x01
+                if user32.GetAsyncKeyState(button) & 0x8000:
+                    return known
+            return detect(cls, window)
+        ScalingTracker.get_window_dpi_scaling = classmethod(get_window_dpi_scaling)
+    except Exception as error:
+        _log_exc("ctk dpi drag patch", error)
+
+
+_tune_customtkinter()
 
 try:
     from PIL import Image, ImageOps, ImageStat
@@ -3949,6 +4006,8 @@ class BaseSection(ctk.CTkFrame):
         self._futures = []
         self._lbs: List[tk.Listbox] = []
         self._rows: dict = {}       # path -> виджеты строки-карточки
+        self._row_backlog: list = []  # files whose rows are not built yet
+        self._row_job = None
         self._selected: set = set()
         self._sizes: dict = {}      # path -> размер, для сводки
         self._toast = None
@@ -4457,20 +4516,36 @@ class BaseSection(ctk.CTkFrame):
                                 reverse=True)
             else:
                 self.files.sort(key=lambda p: self._added_seq.get(p, 0))
-            for p in self.files:
-                rd = self._rows.get(p)
-                if rd:
-                    rd["frame"].pack_forget()
-                    rd["frame"].pack(fill="x", padx=4, pady=3)
+            frames = [self._rows[p]["frame"] for p in self.files if p in self._rows]
+            # New rows are packed at the end already; repacking every row on
+            # each addition made adding files quadratic.
+            if [str(f) for f in frames] == [str(w) for w in self.rowsarea.pack_slaves()]:
+                return
+            for frame in frames:
+                frame.pack_forget()
+                frame.pack(fill="x", padx=4, pady=3)
         except Exception as e:
             _log_exc("apply sort", e)
 
     def _add_file_row(self, path: str):
-        try:
-            size = os.path.getsize(path)
-        except Exception:
-            size = 0
-        self._sizes[path] = size
+        size = self._sizes.get(path)
+        if size is None:
+            try:
+                size = os.path.getsize(path)
+            except Exception:
+                size = 0
+            self._sizes[path] = size
+        # Fonts are shared by every row: a CTkFont per label made each row
+        # cost five Tk fonts, and a DPI change rescaled all of them.
+        fonts = self.__dict__.get("_row_fonts")
+        if fonts is None:
+            fonts = self._row_fonts = {
+                "ext": ctk.CTkFont(size=11, weight="bold"),
+                "name": ctk.CTkFont(size=14, weight="bold"),
+                "meta": ctk.CTkFont(size=11),
+                "size": ctk.CTkFont(size=13),
+                "chip": ctk.CTkFont(size=12, weight="bold"),
+            }
         r = ctk.CTkFrame(self.rowsarea, corner_radius=9, fg_color=CLR_ROW,
                          border_width=1, border_color=CLR_ROW)
         r.pack(fill="x", padx=4, pady=3)
@@ -4478,28 +4553,26 @@ class BaseSection(ctk.CTkFrame):
         ext = Path(path).suffix.lstrip(".").upper()[:4] or "?"
         icon_lbl = ctk.CTkLabel(r, text=ext, width=56, height=42,
                                 corner_radius=6, fg_color=CLR_GHOST,
-                                text_color=CLR_MUTED,
-                                font=ctk.CTkFont(size=11, weight="bold"))
+                                text_color=CLR_MUTED, font=fonts["ext"])
         icon_lbl.grid(row=0, column=0, rowspan=2, padx=(8, 6), pady=6)
         name = ctk.CTkLabel(r, text=os.path.basename(path), anchor="w",
-                            font=ctk.CTkFont(size=14, weight="bold"))
+                            font=fonts["name"])
         name.grid(row=0, column=1, sticky="w", padx=(4, 6), pady=(6, 0))
         meta = ctk.CTkLabel(r, text=os.path.dirname(path), anchor="w",
-                            font=ctk.CTkFont(size=11), text_color=CLR_MUTED)
+                            font=fonts["meta"], text_color=CLR_MUTED)
         meta.grid(row=1, column=1, sticky="w", padx=(4, 6), pady=(0, 6))
         # фиксированная ширина — размеры выстраиваются в колонку
         right = ctk.CTkLabel(r, text=human_size(size), anchor="e", width=160,
-                             font=ctk.CTkFont(size=13), text_color=CLR_MUTED)
+                             font=fonts["size"], text_color=CLR_MUTED)
         right.grid(row=0, column=2, rowspan=2, sticky="e", padx=6)
         chip = ctk.CTkLabel(r, text="", anchor="center", corner_radius=8,
-                            font=ctk.CTkFont(size=12, weight="bold"),
+                            font=fonts["chip"],
                             fg_color="transparent", text_color=CLR_MUTED,
                             width=112, height=24)
         chip.grid(row=0, column=3, rowspan=2, padx=(4, 10))
-        bar = ctk.CTkProgressBar(r, width=112, height=5, progress_color=CLR_ACC)
-        bar.set(0)
+        # the progress bar is created when the file starts (_row_bar)
         rd = self._rows[path] = {"frame": r, "name": name, "meta": meta,
-                                 "right": right, "chip": chip, "bar": bar,
+                                 "right": right, "chip": chip, "bar": None,
                                  "icon": icon_lbl, "state": "new", "path": path}
         for w in (r, icon_lbl, name, meta, right, chip):
             try:
@@ -4567,26 +4640,52 @@ class BaseSection(ctk.CTkFrame):
         except Exception:
             pass
 
+    @staticmethod
+    def _row_bar(rd):
+        """Row progress bar, created on first use: most rows never need one."""
+        bar = rd.get("bar")
+        if bar is None:
+            bar = rd["bar"] = ctk.CTkProgressBar(rd["frame"], width=112, height=5,
+                                                 progress_color=CLR_ACC)
+            bar.set(0)
+        return bar
+
+    @staticmethod
+    def _hide_row_bar(rd):
+        bar = rd.get("bar")
+        if bar is None:
+            return
+        try:
+            bar.stop()
+        except Exception:
+            pass
+        bar.grid_remove()
+
     def _set_row_state(self, path: str, state: str, data=None):
         rd = self._rows.get(path)
+        if not rd and path in self._row_backlog:
+            self._flush_rows()
+            rd = self._rows.get(path)
         if not rd:
             return
         try:
-            chip, bar = rd["chip"], rd["bar"]
+            chip = rd["chip"]
             if state == "queued":
                 if rd["state"] in ("done", "warn", "unchanged", "limit", "fail"):
                     return
-                bar.grid_remove()
+                self._hide_row_bar(rd)
                 chip.grid()
                 chip.configure(text=t("queued"), fg_color=CLR_GHOST,
                                text_color=CLR_MUTED)
             elif state == "run":
                 chip.grid_remove()
+                bar = self._row_bar(rd)
                 bar.grid(row=0, column=3, rowspan=2, padx=(4, 10))
                 bar.configure(mode="indeterminate")
                 bar.start()
             elif state == "prog":
                 chip.grid_remove()
+                bar = self._row_bar(rd)
                 bar.grid(row=0, column=3, rowspan=2, padx=(4, 10))
                 try:
                     bar.stop()
@@ -4596,11 +4695,7 @@ class BaseSection(ctk.CTkFrame):
                 bar.set(max(0.0, min(1.0, float(data or 0))))
             elif state in ("done", "warn"):
                 orig, new = data
-                try:
-                    bar.stop()
-                except Exception:
-                    pass
-                bar.grid_remove()
+                self._hide_row_bar(rd)
                 chip.grid()
                 pct = int(round((1 - new / orig) * 100)) if orig else 0
                 rd["right"].configure(
@@ -4610,17 +4705,12 @@ class BaseSection(ctk.CTkFrame):
                                fg_color=CLR_OK_SOFT if state == "done" else CLR_GHOST,
                                text_color=CLR_OK if state == "done" else CLR_WARN)
             elif state in ("unchanged", "limit"):
-                bar.stop()
-                bar.grid_remove()
+                self._hide_row_bar(rd)
                 chip.grid()
                 chip.configure(text=t("already_optimized") if state == "unchanged" else t("target_unreachable"),
                                fg_color=CLR_GHOST, text_color=CLR_MUTED if state == "unchanged" else CLR_WARN)
             elif state == "fail":
-                try:
-                    bar.stop()
-                except Exception:
-                    pass
-                bar.grid_remove()
+                self._hide_row_bar(rd)
                 chip.grid()
                 msg = tr_msg(str(data or ""))
                 if len(msg) > 26:
@@ -4768,21 +4858,74 @@ class BaseSection(ctk.CTkFrame):
     def _collect_paths(self, p) -> List[str]:
         return collect_files(p, self.EXTS, self._recurse())
 
+    ROW_BATCH = 12  # rows built at once; larger drops arrive in slices
+
     def add_paths(self, paths: List[str]):
-        added = 0
+        known = set(self.files)
+        fresh = []
         for p in paths:
             for f in self._collect_paths(p):
                 f = os.path.normpath(f)
-                if f not in self.files:
+                if f not in known:
+                    known.add(f)
                     self.files.append(f)
                     self._seq_counter += 1
                     self._added_seq[f] = self._seq_counter
-                    self._add_file_row(f)
-                    added += 1
-        if added:
+                    try:
+                        self._sizes[f] = os.path.getsize(f)
+                    except OSError:
+                        self._sizes[f] = 0
+                    fresh.append(f)
+        if not fresh:
+            return
+        added = len(fresh)
+        # A row costs ~15 ms of Tk work; hundreds of files at once used to
+        # freeze the window for seconds. The first rows appear at once, the
+        # rest in slices between events (_drain_rows).
+        if not self._row_backlog:
+            for f in fresh[:self.ROW_BATCH]:
+                self._add_file_row(f)
+            fresh = fresh[self.ROW_BATCH:]
+        if fresh:
+            self._row_backlog.extend(fresh)
+            if self._row_job is None:
+                self._row_job = self.after(15, self._drain_rows)
+        self._apply_sort()
+        self._update_count()
+        self._log(f"+ {added}")
+
+    def _drain_rows(self):
+        self._row_job = None
+        deadline = time.perf_counter() + 0.04
+        backlog = self._row_backlog
+        while backlog and time.perf_counter() < deadline:
+            self._build_backlog_row(backlog.pop(0))
+        if backlog:
+            self._row_job = self.after(15, self._drain_rows)
+        else:
             self._apply_sort()
-            self._update_count()
-            self._log(f"+ {added}")
+
+    def _build_backlog_row(self, path: str):
+        if path in self._rows or path not in self._sizes:
+            return  # removed or cleared meanwhile
+        try:
+            self._add_file_row(path)
+        except Exception as e:
+            _log_exc("file row", e)
+
+    def _flush_rows(self):
+        """Build every pending row now: a run reports progress per row."""
+        if self._row_job is not None:
+            try:
+                self.after_cancel(self._row_job)
+            except Exception:
+                pass
+            self._row_job = None
+        if self._row_backlog:
+            backlog, self._row_backlog = self._row_backlog, []
+            for path in backlog:
+                self._build_backlog_row(path)
+            self._apply_sort()
 
     def _add(self):
         init = load_settings().get("last_dir") or ""
@@ -4813,6 +4956,7 @@ class BaseSection(ctk.CTkFrame):
         self._update_count()
 
     def _clear(self):
+        self._row_backlog.clear()
         for rd in self._rows.values():
             try:
                 rd["frame"].destroy()
@@ -4860,6 +5004,7 @@ class BaseSection(ctk.CTkFrame):
     def _launch_batch(self, *, ext_fn, pool_fn, pool_args_fn, serial_fn,
                       workers: int, size_div: int, mode: str, single_fn=None):
         """Подготовка и запуск фонового пакета. Вызывать из _start."""
+        self._flush_rows()
         save_settings(self._collect())
         self.settings = load_settings()
         stop_flag.clear()
@@ -7849,12 +7994,45 @@ class App(TkinterDnD.DnDWrapper, ctk.CTk):
         if is_frozen() or os.environ.get("NEXUS_SINGLE") == "1":
             _start_instance_server()
         self.after(300, self._poll_ipc)
+        self._start_stall_watch()
         try:
             context_menu_health_check()
         except Exception as e:
             _log_exc("menu health call", e)
         if _CLI_PATHS:
             self.after(450, lambda: self.route_paths(_CLI_PATHS))
+
+    def _start_stall_watch(self):
+        """Diagnostics for freezes we cannot reproduce: when the window stops
+        handling events for more than half a second, nexus.log gets how long
+        it lasted and where the UI thread was (at most once per 10 s)."""
+        beat = [time.monotonic()]
+        ui_thread = threading.get_ident()
+
+        def pulse():
+            beat[0] = time.monotonic()
+            if not app_closing.is_set():
+                self.after(100, pulse)
+
+        def watch():
+            stack, started, last_report = None, 0.0, 0.0
+            while not app_closing.is_set():
+                time.sleep(0.2)
+                now = time.monotonic()
+                late = now - beat[0]
+                if late > 0.5 and stack is None:
+                    frame = sys._current_frames().get(ui_thread)
+                    stack = "".join(traceback.format_stack(frame, limit=10)) if frame else "?"
+                    started = beat[0]
+                elif late <= 0.5 and stack is not None:
+                    if now - last_report > 10:
+                        log.info("UI stall %.1f s; UI thread was at:\n%s",
+                                 beat[0] - started, stack)
+                        last_report = now
+                    stack = None
+
+        pulse()
+        threading.Thread(target=watch, daemon=True, name="ui-watch").start()
 
     def _on_sys_appearance(self, _mode):
         for section in self._sections.values():

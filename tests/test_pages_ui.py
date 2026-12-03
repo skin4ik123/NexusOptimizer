@@ -6,7 +6,8 @@
   - reordering, also of a selection and onto the last place;
   - dragging pages out of the window exports them, dropping them back inside
     reorders instead of importing copies;
-  - compressed photos can still be merged into one PDF afterwards.
+  - compressed photos can still be merged into one PDF afterwards;
+  - a large drop builds its file rows in slices without losing any.
 
 Run:  python tests/test_pages_ui.py
 """
@@ -319,6 +320,36 @@ def scenario(name, root):
             settle(app, 1.0)
             assert not sec.is_running
             assert sorted(x.name for x in source.rglob("*")) == before, "nothing new was written"
+        elif name == "big-list":
+            # Large drops build their rows in slices; the list stays complete,
+            # ordered and correct whatever happens before the slices finish.
+            app.show("img")
+            sec = app.current
+            photos = []
+            for i in range(70):
+                path = source / f"b{i:02d}.jpg"
+                Image.new("RGB", (120, 90), (i * 3, 90, 140)).save(path, quality=30)
+                photos.append(str(path))
+            sec.add_paths(photos[:60])
+            assert len(sec._rows) == sec.ROW_BATCH, "only the first rows are built at once"
+            assert sec.count_label.cget("text") == "60", "the count covers every file at once"
+            assert pump(app, lambda: len(sec._rows) == 60), "the remaining rows were not built"
+            frames = [str(sec._rows[x]["frame"]) for x in sec.files]
+            assert frames == [str(w) for w in sec.rowsarea.pack_slaves()], "rows are in list order"
+
+            sec._clear()
+            sec.add_paths(photos[:40])
+            sec._clear()
+            settle(app, 0.5)
+            assert not sec._rows and not sec.files, "a cleared list does not grow back"
+
+            sec.add_paths(photos[40:])
+            assert len(sec._rows) < 30
+            sec.multi_var.set(False)
+            sec._start()  # a run needs every row for its progress
+            assert len(sec._rows) == 30 and not sec._row_backlog
+            assert pump(app, lambda: not sec.is_running, 120), "compression did not finish"
+            assert all(sec._rows[x]["state"] in ("done", "unchanged") for x in sec.files)
         else:
             raise SystemExit(f"unknown scenario {name}")
         settle(app)
@@ -342,7 +373,7 @@ if __name__ == "__main__":
     else:
         failed = 0
         with tempfile.TemporaryDirectory(prefix="nexus-pages-") as directory:
-            for name in args.only or ("scroll", "selection", "drag-out", "photo-merge"):
+            for name in args.only or ("scroll", "selection", "drag-out", "photo-merge", "big-list"):
                 case = Path(directory) / name
                 case.mkdir()
                 run = subprocess.run([sys.executable, __file__, "--scenario", name, "--root", str(case)],

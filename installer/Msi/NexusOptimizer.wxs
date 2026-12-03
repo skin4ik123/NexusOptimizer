@@ -51,11 +51,16 @@
       <Files Include="!(bindpath.payload)\**"/>
     </ComponentGroup>
 
+    <!-- The shortcuts carry no Icon attribute on purpose: Windows Installer
+         requires a shortcut icon to have the target's extension (".exe"), and
+         the "AppIco" entry made Start menu tiles and taskbar pins, which reuse
+         the Start menu shortcut, show a blank white icon. Without it the
+         shortcut takes icon 0 from NexusOptimizer.exe itself. -->
     <ComponentGroup Id="Shortcuts" Directory="ProgramMenuFolder">
       <Component Id="StartMenuShortcut">
         <Shortcut Id="AppShortcut" Name="Nexus Optimizer"
                   Target="[INSTALLFOLDER]NexusOptimizer.exe"
-                  WorkingDirectory="INSTALLFOLDER" Icon="AppIco"/>
+                  WorkingDirectory="INSTALLFOLDER"/>
         <RegistryValue Root="HKMU" Key="Software\NexusOptimizer" Name="startMenuShortcut"
                        Type="integer" Value="1" KeyPath="yes"/>
       </Component>
@@ -71,7 +76,7 @@
       <Component Id="DesktopShortcut" Directory="DesktopFolder" Condition="DESKTOP_SHORTCUT=1">
         <Shortcut Id="AppDesktopShortcut" Name="Nexus Optimizer"
                   Target="[INSTALLFOLDER]NexusOptimizer.exe"
-                  WorkingDirectory="INSTALLFOLDER" Icon="AppIco"/>
+                  WorkingDirectory="INSTALLFOLDER"/>
         <RegistryValue Root="HKMU" Key="Software\NexusOptimizer" Name="desktopShortcut"
                        Type="integer" Value="1" KeyPath="yes"/>
       </Component>
