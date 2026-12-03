@@ -116,9 +116,9 @@ user by default and needs no administrator rights.
 Silent install:
 
 ```powershell
-NexusOptimizer-Setup-4.0.1.exe /S
-NexusOptimizer-Setup-4.0.1.exe /S /allusers /nodesktop
-NexusOptimizer-Setup-4.0.1.exe /S /dir="C:\Apps\Nexus Optimizer" /nomenu
+NexusOptimizer-Setup-4.0.2.exe /S
+NexusOptimizer-Setup-4.0.2.exe /S /allusers /nodesktop
+NexusOptimizer-Setup-4.0.2.exe /S /dir="C:\Apps\Nexus Optimizer" /nomenu
 ```
 
 ## Building from source

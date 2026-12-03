@@ -121,8 +121,10 @@ class MainWindow(QWidget, TaskHost):
         bind("Escape", self.cancel_current_task)
         bind("Ctrl+A", lambda: self._call("select_all_hotkey"))
         bind("F2", self.scan_hotkey)
+        bind("Ctrl+Shift+S", self.scan_hotkey)
         # a focused text field keeps Ctrl+Delete (delete the next word)
         bind("Ctrl+Delete", self.clear_hotkey)
+        bind("Ctrl+Shift+N", lambda: self.clear_hotkey(text_key=False))
 
     def scan_hotkey(self):
         """F2 on the scanner page: scan. Other pages ignore it. It never stops a
@@ -134,10 +136,13 @@ class MainWindow(QWidget, TaskHost):
             except Exception as error:
                 core._log_exc("hotkey", error)
 
-    def clear_hotkey(self):
-        """Ctrl+Delete: clear the list of the current page (scanned pages go to
-        the recovery list, as with the button); not while it is working."""
+    def clear_hotkey(self, text_key=True):
+        """Ctrl+Delete or Ctrl+Shift+N: clear the list of the current page
+        (scanned pages go to the recovery list, as with the button); not while
+        it is working. Only Ctrl+Delete (text_key) means something in a text field."""
         focus = QApplication.focusWidget()
+        if not text_key:
+            focus = None
         if isinstance(focus, QLineEdit):
             # in a text field Ctrl+Delete keeps its usual meaning: delete the
             # next word (Qt 6 does not claim it for the field by itself)
