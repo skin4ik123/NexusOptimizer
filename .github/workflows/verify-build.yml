@@ -116,6 +116,48 @@ jobs:
           if ($remove.ExitCode -notin 0, 3010) { throw "Uninstall failed: $($remove.ExitCode)" }
           if (Test-Path "$installed/NexusOptimizer.exe") { throw 'Executable remained after uninstall' }
           Write-Host 'Installer, installed GUI, both scanner workers and uninstall verified'
+      - name: Upgrade from the published release keeps settings and history
+        shell: pwsh
+        run: |
+          # Uses the real profile folder (the other steps redirect APPDATA, which is
+          # why an upgrade wiping %APPDATA%\NexusOptimizer went unnoticed).
+          $previous = Join-Path $env:RUNNER_TEMP 'NexusOptimizer-Setup-previous.exe'
+          Invoke-WebRequest 'https://github.com/skin4ik123/NexusOptimizer/releases/download/v4.0.0/NexusOptimizer-Setup-4.0.0.exe' -OutFile $previous
+          $dir = Join-Path $env:RUNNER_TEMP 'nexus-upgrade'
+          $data = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'NexusOptimizer'
+          $msi = (Resolve-Path artifacts/NexusOptimizer.msi).Path
+          $installer = New-Object -ComObject WindowsInstaller.Installer
+          $view = $installer.OpenDatabase($msi, 0).OpenView("SELECT Value FROM Property WHERE Property = 'ProductCode'")
+          $view.Execute()
+          $product = $view.Fetch().StringData(1)
+          function Install-Previous {
+            $p = Start-Process $previous -ArgumentList @('/S','/nodesktop','/nomenu',"/dir=$dir") -PassThru -Wait
+            if ($p.ExitCode -notin 0, 3010) { throw "Previous release setup failed: $($p.ExitCode)" }
+            New-Item -ItemType Directory -Force -Path $data | Out-Null
+            Set-Content -Encoding UTF8 -Path (Join-Path $data 'settings.json') -Value '{"lang": "en", "theme": "Dark", "pdf_preset_key": "max"}'
+            Set-Content -Encoding UTF8 -Path (Join-Path $data 'history.json') -Value '[{"mode": "PDF", "count": 3, "saved_mb": 1.5, "time": "01.12 10:00"}]'
+          }
+          # 1. The cause, shown: a plain MSI upgrade over 4.0.0 (no setup program).
+          Install-Previous
+          $p = Start-Process msiexec.exe -ArgumentList @('/i', "`"$msi`"", '/qn', '/norestart', 'ALLUSERS=2', 'MSIINSTALLPERUSER=1', "INSTALLFOLDER=`"$dir`"") -PassThru -Wait
+          if ($p.ExitCode -notin 0, 3010) { throw "Plain MSI upgrade failed: $($p.ExitCode)" }
+          Write-Host "Plain MSI upgrade from 4.0.0 kept settings.json: $(Test-Path (Join-Path $data 'settings.json'))"
+          $p = Start-Process msiexec.exe -ArgumentList @('/x', $product, '/qn', '/norestart') -PassThru -Wait
+          if ($p.ExitCode -notin 0, 3010) { throw "Uninstall failed: $($p.ExitCode)" }
+          # 2. The fix: the setup program keeps them.
+          Install-Previous
+          $setup = (Get-ChildItem artifacts/NexusOptimizer-Setup-*.exe).FullName
+          $p = Start-Process $setup -ArgumentList @('/S','/nodesktop','/nomenu',"/dir=$dir") -PassThru -Wait
+          if ($p.ExitCode -notin 0, 3010) { throw "Upgrade failed: $($p.ExitCode)" }
+          if (-not (Test-Path "$dir/NexusOptimizer.exe")) { throw 'Upgrade left no program' }
+          $settings = Get-Content (Join-Path $data 'settings.json') -Raw | ConvertFrom-Json
+          if ($settings.lang -ne 'en' -or $settings.theme -ne 'Dark' -or $settings.pdf_preset_key -ne 'max') { throw 'The upgrade lost the settings' }
+          if (-not (Test-Path (Join-Path $data 'history.json'))) { throw 'The upgrade lost the history' }
+          Write-Host 'Upgrade from 4.0.0 through the setup program kept settings, language and history'
+          # 3. Removing the program still removes its data.
+          $p = Start-Process msiexec.exe -ArgumentList @('/x', $product, '/qn', '/norestart') -PassThru -Wait
+          if ($p.ExitCode -notin 0, 3010) { throw "Uninstall failed: $($p.ExitCode)" }
+          Write-Host "After uninstall settings.json remains: $(Test-Path (Join-Path $data 'settings.json'))"
       - name: Upload the single installer
         uses: actions/upload-artifact@v4
         with:

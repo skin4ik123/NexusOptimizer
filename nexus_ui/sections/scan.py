@@ -478,7 +478,9 @@ class ScanSection(Page, SectionCore):
         tools.add_stretch()
         tools.add(w.button(t("restore_original"), "restore", subtle=True)).clicked.connect(self.restore_original)
         tools.add(w.button(t("remove_sel"), "minus", subtle=True)).clicked.connect(self.remove_pages)
-        tools.add(w.button(t("clear_list"), "trash", subtle=True)).clicked.connect(self.clear_pages)
+        clear = tools.add(w.button(t("clear_list"), "trash", subtle=True))
+        clear.clicked.connect(self.clear_pages)
+        clear.setToolTip(f"{t('clear_list')} · Ctrl+Delete")
         right.layout().addWidget(tools)
         self.sel_label = w.label("", "tertiary")
         right.layout().addWidget(self.sel_label)
@@ -494,7 +496,7 @@ class ScanSection(Page, SectionCore):
         self.progress.setSizePolicy(keep)
         self.progress.hide()
         bar.layout().addWidget(self.progress)
-        self.scan_btn = w.button(t("scan_btn"), "scan", accent=True, big=True)
+        self.scan_btn = w.button(self.scan_label(), "scan", accent=True, big=True)
         self.scan_btn.clicked.connect(self.scan)
         save_pdf = w.button(t("save_pdf"), "save_pdf", big=True)
         save_pdf.clicked.connect(self.save_one_pdf)
@@ -720,6 +722,10 @@ class ScanSection(Page, SectionCore):
         self._recovery_window.show()
 
     # ------------------------------------------------------------------ scanning
+    @staticmethod
+    def scan_label():
+        return f"{t('scan_btn')} · F2"   # F2 scans on this page
+
     def scan(self):
         if self._job is not None:
             self.cancel_scan()
@@ -871,7 +877,7 @@ class ScanSection(Page, SectionCore):
         if self._busy:
             self._busy = False
             self.ui_busy(False)
-        self.scan_btn.setText(t("scan_btn"))
+        self.scan_btn.setText(self.scan_label())
         w.fit_button(self.scan_btn)
         try:
             if not any(os.path.isfile(p) for p in info.get("raw_paths", [])):

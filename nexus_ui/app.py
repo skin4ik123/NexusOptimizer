@@ -10,7 +10,7 @@ import traceback
 
 from PySide6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, QRect, Qt, QTimer
 from PySide6.QtGui import QGuiApplication, QIcon, QKeySequence, QPainter, QShortcut
-from PySide6.QtWidgets import (QApplication, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QStackedWidget,
+from PySide6.QtWidgets import (QAbstractSpinBox, QApplication, QLineEdit, QPlainTextEdit, QTextEdit, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QStackedWidget,
                                QVBoxLayout, QWidget)
 
 import NexusPDFOptimizer as core
@@ -120,6 +120,42 @@ class MainWindow(QWidget, TaskHost):
         bind("Ctrl+O", lambda: self._call("add_dialog"))
         bind("Escape", self.cancel_current_task)
         bind("Ctrl+A", lambda: self._call("select_all_hotkey"))
+        bind("F2", self.scan_hotkey)
+        # a focused text field keeps Ctrl+Delete (delete the next word)
+        bind("Ctrl+Delete", self.clear_hotkey)
+
+    def scan_hotkey(self):
+        """F2 on the scanner page: scan. Other pages ignore it. It never stops a
+        scan that is running (Esc does), so a second press cannot lose pages."""
+        section = self.current
+        if getattr(section, "_job", None) is None and hasattr(section, "scan"):
+            try:
+                section.scan()
+            except Exception as error:
+                core._log_exc("hotkey", error)
+
+    def clear_hotkey(self):
+        """Ctrl+Delete: clear the list of the current page (scanned pages go to
+        the recovery list, as with the button); not while it is working."""
+        focus = QApplication.focusWidget()
+        if isinstance(focus, QLineEdit):
+            # in a text field Ctrl+Delete keeps its usual meaning: delete the
+            # next word (Qt 6 does not claim it for the field by itself)
+            if not focus.isReadOnly():
+                focus.cursorWordForward(True)
+                focus.del_()
+            return
+        if isinstance(focus, (QAbstractSpinBox, QPlainTextEdit, QTextEdit)):
+            return
+        section = self.current
+        if getattr(section, "is_running", False):
+            return
+        handler = getattr(section, "clear_pages", None) or getattr(section, "clear_files", None)
+        if handler is not None:
+            try:
+                handler()
+            except Exception as error:
+                core._log_exc("hotkey", error)
 
     def _call(self, name):
         section = self.current

@@ -64,7 +64,7 @@ from nexus_labels import LABELS
 _PDF_WORKER_MODE = "--nexus-pdf-worker" in sys.argv
 
 APP_NAME = "Nexus Optimizer"
-APP_VERSION = "4.0.0"
+APP_VERSION = "4.0.1"
 APP_AUTHOR = "Artur Yurchuk"
 APP_CREDIT = f"Crafted by {APP_AUTHOR}"
 
@@ -861,6 +861,8 @@ TRANSLATIONS = {
         "refresh_dev": "Обновить список",
         "remove_sel": "Убрать выбранные",
         "clear_list": "Очистить список",
+        "hotkeys": "Горячие клавиши",
+        "hotkeys_list": "F2 — сканировать (на странице «Сканер») · Ctrl+Enter — начать · Ctrl+O — добавить файлы · Delete — убрать выбранное · Ctrl+Delete — очистить список · Ctrl+A — выбрать всё · Esc — остановить",
         "comp_settings": "Сжатие при сохранении",
         "gray_pdf": "Серый режим (PDF)",
         "gray_scan_pdf": "Серый режим (для сканов PDF)",
@@ -1109,6 +1111,8 @@ TRANSLATIONS = {
         "refresh_dev": "Refresh list",
         "remove_sel": "Remove selected",
         "clear_list": "Clear list",
+        "hotkeys": "Keyboard shortcuts",
+        "hotkeys_list": "F2 — scan (on the Scanner page) · Ctrl+Enter — start · Ctrl+O — add files · Delete — remove selected · Ctrl+Delete — clear the list · Ctrl+A — select all · Esc — stop",
         "comp_settings": "Compression on save",
         "gray_pdf": "Grayscale (PDF)",
         "gray_scan_pdf": "Grayscale (for scanned PDFs)",
