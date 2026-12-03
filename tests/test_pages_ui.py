@@ -66,6 +66,8 @@ def scenario(name, root):
 
     def click(sec, path, modifier=Qt.KeyboardModifier.NoModifier, where="thumb"):
         grid = sec.grid
+        grid.doItemsLayout()   # icon-mode layout is lazy; a click must hit the card it aims at
+        settle(0.05)
         rect = grid.visualRect(grid.model().index(sec.pages.index(path)))
         from nexus_ui.sections.scan import PageDelegate
         _card, thumb, check, _l, _r, _n = PageDelegate.rects(rect)
@@ -113,7 +115,8 @@ def scenario(name, root):
             settle()
             p = list(sec.pages)
             click(sec, p[0])
-            assert sec.selected_pages() == [p[0]]
+            assert sec.selected_pages() == [p[0]], (sec.selected_pages(), sec.grid.visualRect(sec.grid.model().index(0)),
+                                                   sec.grid.viewport().size(), sec.grid.isVisible())
             click(sec, p[2], Qt.KeyboardModifier.ShiftModifier)
             assert sec.selected_pages() == p[0:3], sec.selected_pages()
             click(sec, p[5], Qt.KeyboardModifier.ControlModifier)

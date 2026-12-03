@@ -18,6 +18,9 @@ if sys.platform != "win32" and not os.environ.get("QT_QPA_PLATFORM"):
 
 
 def start(nx):
+    # a failed check must end the test with its traceback, not wait on the
+    # program's error message box that nobody closes on a build machine
+    sys.excepthook = sys.__excepthook__
     from nexus_ui import app as qtapp
     app = qtapp.create_app([sys.argv[0]])
     window = qtapp.MainWindow()
