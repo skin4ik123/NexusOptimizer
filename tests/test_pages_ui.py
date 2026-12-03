@@ -335,9 +335,12 @@ def scenario(name, root):
                 qh.section(app, window, "scan")
                 press(Qt.Key.Key_F2)
                 assert calls == ["scan"], calls
+                press(Qt.Key.Key_S, Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)
+                assert calls == ["scan", "scan"], "Ctrl+Shift+S scans too"
                 window.current._job = object()       # a scan is running
                 press(Qt.Key.Key_F2)
-                assert calls == ["scan"], "F2 must not stop a running scan"
+                press(Qt.Key.Key_S, Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)
+                assert calls == ["scan", "scan"], "neither shortcut stops a running scan"
                 window.current._job = None
             finally:
                 ScanSection.scan = original_scan
@@ -360,6 +363,11 @@ def scenario(name, root):
             press(Qt.Key.Key_Delete, Qt.KeyboardModifier.ControlModifier, pdf.rename_edit)
             assert len(pdf.files) == 3, "Ctrl+Delete in a text field edits the text, not the list"
             assert pdf.rename_edit.text().strip() == "final", pdf.rename_edit.text()
+            # Ctrl+Shift+N has no meaning in text: it clears the list even from a field
+            press(Qt.Key.Key_N, Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier, pdf.rename_edit)
+            assert pdf.files == [] and pdf.rename_edit.text().strip() == "final", pdf.files
+            pdf.add_paths(docs)
+            assert len(pdf.files) == 3
             pdf.list.setFocus()
             press(Qt.Key.Key_Delete, Qt.KeyboardModifier.ControlModifier, pdf.list)
             assert pdf.files == [], pdf.files
