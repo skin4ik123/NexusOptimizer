@@ -90,6 +90,25 @@ def main(executable):
             with nx.fitz.open(scan_out) as document:
                 xref = document[0].get_images(full=True)[0][0]
                 assert document.xref_get_key(xref, "Filter")[1] == "/CCITTFaxDecode"
+            # A document with a blue stamp becomes layers (nexus_mrc in the bundle).
+            with nx.fitz.open() as document:
+                page = document.new_page(width=595, height=842)
+                page.insert_textbox(nx.fitz.Rect(50, 60, 545, 780), "Sample document, unit 41, section B. " * 90, fontsize=10)
+                pix = page.get_pixmap(dpi=300)
+            office = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+            ImageDraw.Draw(office).ellipse((1500, 2700, 1940, 3140), outline=(40, 70, 175), width=12)
+            layered, layered_out = root / "office.pdf", root / "office_out.pdf"
+            with nx.fitz.open() as document:
+                data = io.BytesIO()
+                office.save(data, "JPEG", quality=90)
+                page = document.new_page(width=595, height=842)
+                page.insert_image(page.rect, stream=data.getvalue())
+                document.save(layered)
+            result = nexus_workers.run_pdf(str(layered), str(layered_out), "smart", 130, 55, False)
+            assert result[1], result
+            with nx.fitz.open(layered_out) as document:
+                masks = [document.xref_get_key(x[0], "Mask") for x in document[0].get_images(full=True)]
+                assert any(kind == "xref" for kind, _value in masks), "layers did not run in the packaged worker"
             picture = Image.new("RGB", (900, 700), "white")
             draw = ImageDraw.Draw(picture)
             for i in range(60):
@@ -100,7 +119,7 @@ def main(executable):
                 better = executor.submit(nx.optimize_png, raw.getvalue(), 2).result(timeout=180)
             assert len(better) < len(raw.getvalue()), "oxipng did not run in the packaged worker"
             assert ImageChops.difference(Image.open(io.BytesIO(better)).convert("RGB"), picture).getbbox() is None
-            print("PASS test_windowed_packaged_g4_and_oxipng", flush=True)
+            print("PASS test_windowed_packaged_g4_layers_and_oxipng", flush=True)
         finally:
             nx.stop_flag.clear()
             nexus_workers._runtime.clear()
