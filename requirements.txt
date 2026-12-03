@@ -11,6 +11,7 @@ imageio-ffmpeg>=0.8.2,<0.9
 comtypes>=1.5,<1.6
 pillow-heif>=1.9,<2.0
 pyinstaller>=6.22,<7.0
+pyoxipng>=9.1,<10
 
 # pytwain is deliberately absent: it is distributed strictly under GPL-2.0, with
 # no "or later", which is incompatible with both AGPL-3.0 (PyMuPDF) and GPL-3.0

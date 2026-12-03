@@ -20,17 +20,18 @@ Everything else is permissive and imposes no further conditions.
 
 | Component | Version | Purpose | Licence |
 | --- | --- | --- | --- |
-| PyMuPDF / MuPDF | 1.26.7 | PDF page and image compression | AGPL-3.0 or commercial (Artifex) |
-| pikepdf / QPDF | 9.11.0 | PDF structure, linearization, metadata | MPL-2.0 |
-| FFmpeg | 7.1 (gyan.dev essentials) | video transcoding | GPL-3.0 |
-| imageio-ffmpeg | 0.6.0 | locating and running FFmpeg | BSD-2-Clause |
-| Pillow | 11.3.0 | image decoding, scaling, saving | MIT-CMU |
-| pillow-heif / libheif | 1.5.0 | HEIC/HEIF/AVIF photos | BSD-3-Clause (libheif: LGPL-3.0) |
-| CustomTkinter | 5.2.2 | interface widgets | CC0-1.0 |
-| tkinterdnd2 / tkdnd | 0.4.4.1 | drag and drop | MIT |
-| comtypes | 1.4.16 | Explorer shortcuts | MIT |
+| PyMuPDF / MuPDF | 2.2 / 1.28.6 | PDF page and image compression | AGPL-3.0 or commercial (Artifex) |
+| pikepdf / QPDF | 10.18.3 | PDF structure, linearization, metadata | MPL-2.0 |
+| FFmpeg | 9.0.2 (gyan.dev essentials, via imageio-ffmpeg) | video transcoding | GPL-3.0 |
+| imageio-ffmpeg | 0.8.2 | locating and running FFmpeg | BSD-2-Clause |
+| Pillow (with libtiff) | 13.0.0 | image decoding, scaling, saving; CCITT G4 for 1-bit scans | MIT-CMU (libtiff: libtiff licence) |
+| pillow-heif / libheif | 1.9.0 | HEIC/HEIF/AVIF photos | BSD-3-Clause (libheif: LGPL-3.0) |
+| pyoxipng / oxipng | 9.1.1 | lossless PNG re-optimisation | MIT |
+| CustomTkinter | 6.0.0 | interface widgets | CC0-1.0 |
+| tkinterdnd2 / tkdnd | 0.7.0 | drag and drop | MIT |
+| comtypes | 1.5.0 | Explorer shortcuts | MIT |
 | darkdetect | 0.8.0 | following the Windows theme | BSD-3-Clause |
-| lxml | 6.1.1 | XMP metadata (via pikepdf) | BSD-3-Clause |
+| lxml | 6.2.1 | XMP metadata (via pikepdf) | BSD-3-Clause |
 | Python | 3.13 | runtime | PSF-2.0 |
 
 ## Scanning: WIA and TWAIN

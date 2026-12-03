@@ -222,6 +222,8 @@ def serve(module, port):
                         threads=payload.get("threads", 1), target_bytes=payload.get("target_bytes", 0))
                 elif payload["op"] == "preview":
                     result = module.pdf_preview(payload)
+                elif payload["op"] == "png":
+                    result = module.png_worker_job(payload)
                 else:
                     raise ValueError("err_worker")
                 send({"result": result})
