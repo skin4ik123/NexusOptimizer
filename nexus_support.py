@@ -4,6 +4,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import time
 import shutil
 import tempfile
 import threading
@@ -184,9 +185,23 @@ class AtomicOutput:
         self.path, self.record = allocate_stage(self.destination, self.journal_root)
         return self
 
-    def commit(self):
+    def commit(self, patience: float = 2.0):
         self.check_cancelled()
-        os.replace(self.path, self.destination)
+        # On Windows a reader that has the destination open at this moment
+        # (another thread loading settings, an antivirus scan, a preview pane)
+        # makes the replace fail with "access denied"; it lets go within moments.
+        deadline = time.monotonic() + patience
+        delay = 0.05
+        while True:
+            try:
+                os.replace(self.path, self.destination)
+                break
+            except PermissionError:
+                if time.monotonic() + delay > deadline:
+                    raise
+                time.sleep(delay)
+                delay = min(delay * 2, 0.4)
+                self.check_cancelled()
         self.path = None
         self.record.unlink(missing_ok=True)
         self.record = None

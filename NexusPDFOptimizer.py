@@ -1803,13 +1803,24 @@ def process_video(inp: str, out: str, codec: str, crf: int, preset: str,
 # -------------------- utils --------------------
 
 def load_json(path: Path, default):
-    try:
-        if path.exists():
-            with open(path, "r", encoding="utf-8") as f:
-                return json.load(f)
-    except Exception as e:
-        _log_exc(f"load_json {path.name}", e)
-    return default
+    # A save replacing the file at this very moment denies access on Windows
+    # for a few milliseconds; falling back to the default then would let the
+    # next save overwrite the user's settings with defaults.
+    deadline = time.monotonic() + 1.0
+    while True:
+        try:
+            if path.exists():
+                with open(path, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            return default
+        except PermissionError as e:
+            if time.monotonic() > deadline:
+                _log_exc(f"load_json {path.name}", e)
+                return default
+            time.sleep(0.05)
+        except Exception as e:
+            _log_exc(f"load_json {path.name}", e)
+            return default
 
 
 def save_json(path: Path, data):
