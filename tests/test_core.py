@@ -434,6 +434,67 @@ def test_effective_workers():
     assert effective_workers("garbage", 8, 4) >= 1
 
 
+class _HeldFiles:
+    """Windows semantics of a file another program has open: it can be read,
+    but not renamed or deleted until that program lets go."""
+
+    def __init__(self):
+        self.until = {}
+
+    def hold(self, path, seconds):
+        import time
+        self.until[os.path.abspath(path)] = time.monotonic() + seconds
+
+    def __enter__(self):
+        import time
+        self.saved = os.rename, os.unlink, os.remove
+
+        def check(path):
+            if time.monotonic() < self.until.get(os.path.abspath(path), 0):
+                raise PermissionError(13, "used by another process", path)
+
+        def rename(src, dst, *args, **kwargs):
+            check(src)
+            return self.saved[0](src, dst, *args, **kwargs)
+
+        def unlink(path, *args, **kwargs):
+            check(path)
+            return self.saved[1](path, *args, **kwargs)
+        os.rename, os.unlink, os.remove = rename, unlink, unlink
+        return self
+
+    def __exit__(self, *exc):
+        os.rename, os.unlink, os.remove = self.saved
+
+
+def test_original_moves_after_a_brief_lock():
+    """A reader that holds the original for a moment (thumbnailer, antivirus,
+    sync client) must not leave it in place with a copy in original/."""
+    with tempfile.TemporaryDirectory() as d, _HeldFiles() as held:
+        photo = os.path.join(d, "photo.jpg")
+        Path(photo).write_bytes(b"x" * 100)
+        held.hold(photo, 0.3)
+        assert nexus.move_to_original(photo)
+        assert not os.path.exists(photo)
+        assert Path(d, "original", "photo.jpg").read_bytes() == b"x" * 100
+
+        renamed = os.path.join(d, "doc.pdf")
+        Path(renamed).write_bytes(b"pdf")
+        held.hold(renamed, 0.3)
+        assert nexus.protect_original(renamed)
+        assert sorted(os.listdir(d)) == ["_original_doc.pdf", "original"]
+
+
+def test_original_held_for_long_stays_without_a_copy():
+    with tempfile.TemporaryDirectory() as d, _HeldFiles() as held:
+        photo = os.path.join(d, "photo.jpg")
+        Path(photo).write_bytes(b"x" * 100)
+        held.hold(photo, 30)
+        assert not nexus.move_to_original(photo, patience=0.3)
+        assert Path(photo).read_bytes() == b"x" * 100
+        assert not os.listdir(os.path.join(d, "original")), "no stray copy in original/"
+
+
 def test_translations_complete():
     """The languages must match key for key: a missing one shows the reader
     the internal key name instead of a sentence."""

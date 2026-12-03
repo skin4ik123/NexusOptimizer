@@ -2381,7 +2381,30 @@ def apply_rename(template: str, original_path: str) -> str:
     return result
 
 
-def protect_original(input_path: str) -> bool:
+def _rename_patiently(src: str, dst: str, patience: float = 2.0) -> None:
+    """os.rename that waits while another program holds the file.
+
+    On Windows a file open in Explorer's thumbnailer or preview pane, an
+    antivirus scan, a cloud sync client or our own thumbnail reader cannot be
+    renamed (sharing violation, PermissionError); such readers let go within
+    moments. A plain rename is used on purpose: original/ is on the same
+    volume, and shutil.move's copy-and-delete fallback used to leave a copy in
+    original/ while the locked original stayed where it was.
+    """
+    deadline = time.monotonic() + patience
+    delay = 0.05
+    while True:
+        try:
+            os.rename(src, dst)
+            return
+        except PermissionError:
+            if time.monotonic() + delay > deadline:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 2, 0.4)
+
+
+def protect_original(input_path: str, patience: float = 2.0) -> bool:
     """Если не перемещаем в original/ — переименовать с префиксом _original_."""
     try:
         if not os.path.isfile(input_path):
@@ -2398,14 +2421,14 @@ def protect_original(input_path: str) -> bool:
             while os.path.exists(os.path.join(d, f"_original_{stem}_{i}{ext}")):
                 i += 1
             dest = os.path.join(d, f"_original_{stem}_{i}{ext}")
-        os.rename(input_path, dest)
+        _rename_patiently(input_path, dest, patience)
         return True
     except Exception as e:
         _log_exc("protect_original", e)
         return False
 
 
-def move_to_original(path: str) -> bool:
+def move_to_original(path: str, patience: float = 2.0) -> bool:
     try:
         d = os.path.dirname(path)
         name = os.path.basename(path)
@@ -2418,7 +2441,7 @@ def move_to_original(path: str) -> bool:
             while os.path.exists(os.path.join(od, f"{stem}_{i}{ext}")):
                 i += 1
             dest = os.path.join(od, f"{stem}_{i}{ext}")
-        shutil.move(path, dest)
+        _rename_patiently(path, dest, patience)
         return True
     except Exception as e:
         _log_exc("move_to_original", e)
@@ -4272,7 +4295,7 @@ class BaseSection(ctk.CTkFrame):
                             done=done, total=total, size=human_size(saved)))
                 elif k == "done":
                     p = item[1] or {}
-                    warning = bool(p.get("failed") or p.get("warnings"))
+                    warning = bool(p.get("failed") or p.get("warnings") or p.get("not_moved"))
                     self._finish_run("done", CLR_WARN if warning else CLR_ACC)
                     self.progress.set(1.0)
                     lbl = getattr(self, "summary_lbl", None)
@@ -4288,9 +4311,12 @@ class BaseSection(ctk.CTkFrame):
                     if folder and os.path.isdir(folder):
                         action = (t("history_open"),
                                   lambda f=folder: os.startfile(f))
-                    self.show_toast(t("toast_done").format(
+                    text = t("toast_done").format(
                         ok=p.get("ok", 0), total=p.get("total", 0),
-                        size=human_size(p.get("saved", 0))), "warn" if warning else "ok", action)
+                        size=human_size(p.get("saved", 0)))
+                    if p.get("not_moved"):
+                        text += "\n" + t("toast_orig_busy").format(n=p["not_moved"])
+                    self.show_toast(text, "warn" if warning else "ok", action)
                 elif k == "stopped":
                     self._finish_run("stopped", CLR_WARN)
                     self.show_toast(t("stopped"), "warn")
@@ -5055,6 +5081,7 @@ class BaseSection(ctk.CTkFrame):
         total = len(snapshot)
         changed = unchanged = failed = warnings = saved = moved = processed = 0
         names = []
+        busy_originals = []  # still in place: another program held them
         folder = outdir or os.path.dirname(snapshot[0])
         tasks, planned = [], set()
         for inp in snapshot:
@@ -5089,6 +5116,8 @@ class BaseSection(ctk.CTkFrame):
                 if not outdir:
                     preserved, result_path = finalize_output(inp, hint, move)
                     moved += int(preserved)
+                    if not preserved and os.path.isfile(inp):
+                        busy_originals.append(inp)
                 # Исходник убран в original/ или переименован: строка списка
                 # теперь означает результат, иначе «Объединить в PDF» и
                 # «Сравнить» искали бы файл, которого уже нет.
@@ -5148,6 +5177,17 @@ class BaseSection(ctk.CTkFrame):
                         result = executor.submit(serial_fn, inp, out, progress).result()
                         handle(result, self._real_out(out))
                         q.put(("progress", processed / total, f"{processed}/{total}"))
+            # Second chance once every file is done and nothing of ours reads
+            # them any more; what still fails is reported, not left silently.
+            not_moved = 0
+            for inp in busy_originals:
+                if not os.path.isfile(inp):
+                    continue
+                if (move_to_original(inp, 5.0) if move else protect_original(inp, 5.0)):
+                    moved += 1
+                else:
+                    not_moved += 1
+                    q.put(("log", "⚠ " + t("orig_busy").format(name=os.path.basename(inp))))
             if not app_closing.is_set():
                 add_history({"time": datetime.now().strftime("%d.%m %H:%M"), "mode": mode,
                              "count": changed + unchanged, "saved_mb": round(saved / 1048576, 2),
@@ -5158,7 +5198,8 @@ class BaseSection(ctk.CTkFrame):
             else:
                 q.put(("done", {"ok": changed + unchanged, "total": total, "saved": saved,
                                 "changed": changed, "unchanged": unchanged, "failed": failed,
-                                "warnings": warnings, "processed": processed, "moved": moved, "folder": folder}))
+                                "warnings": warnings, "processed": processed, "moved": moved,
+                                "not_moved": not_moved, "folder": folder}))
         except Exception as error:
             _log_exc("batch worker", error)
             q.put(("error", str(error)[:300]))

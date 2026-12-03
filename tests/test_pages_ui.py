@@ -7,7 +7,8 @@
   - dragging pages out of the window exports them, dropping them back inside
     reorders instead of importing copies;
   - compressed photos can still be merged into one PDF afterwards;
-  - a large drop builds its file rows in slices without losing any.
+  - a large drop builds its file rows in slices without losing any;
+  - an original another program holds is moved once released, or reported.
 
 Run:  python tests/test_pages_ui.py
 """
@@ -350,6 +351,55 @@ def scenario(name, root):
             assert len(sec._rows) == 30 and not sec._row_backlog
             assert pump(app, lambda: not sec.is_running, 120), "compression did not finish"
             assert all(sec._rows[x]["state"] in ("done", "unchanged") for x in sec.files)
+        elif name == "busy-original":
+            # Windows: a file another program has open cannot be renamed or
+            # deleted. One original is held briefly, one for the whole run.
+            held = {}
+            real_rename, real_unlink = os.rename, os.unlink
+
+            def check(path):
+                if time.monotonic() < held.get(os.path.abspath(path), 0):
+                    raise PermissionError(13, "used by another process", path)
+
+            def rename(src, dst, *args, **kwargs):
+                check(src)
+                return real_rename(src, dst, *args, **kwargs)
+
+            def unlink(path, *args, **kwargs):
+                check(path)
+                return real_unlink(path, *args, **kwargs)
+            os.rename, os.unlink, os.remove = rename, unlink, unlink
+            app.show("img")
+            sec = app.current
+            photos = []
+            for i in range(8):
+                path = source / f"busy{i}.jpg"
+                Image.effect_noise((900, 700), 30 + i).convert("RGB").save(path, quality=97)
+                photos.append(str(path))
+            held[os.path.abspath(photos[2])] = time.monotonic() + 1.0
+            held[os.path.abspath(photos[5])] = time.monotonic() + 3600
+            sec.add_paths(photos)
+            sec.multi_var.set(True)
+            sec.move_var.set(True)
+            toasts = []
+            original_toast = sec.show_toast
+            sec.show_toast = lambda text, kind="ok", *a, **k: (toasts.append((text, kind)),
+                                                              original_toast(text, kind, *a, **k))
+            sec._start()
+            assert pump(app, lambda: not sec.is_running, 120), "compression did not finish"
+            settle(app, 0.5)
+            originals = source / "original"
+            moved = sorted(x.name for x in originals.iterdir())
+            assert moved == sorted(Path(x).name for i, x in enumerate(photos) if i != 5), moved
+            assert os.path.isfile(photos[5]), "the held original stays untouched"
+            assert not (originals / "busy5.jpg").exists(), "and no copy of it lands in original/"
+            assert not any(os.path.isfile(x) for i, x in enumerate(photos) if i != 5)
+            assert toasts and toasts[-1][1] == "warn" and "1" in toasts[-1][0], toasts
+            os.rename, os.unlink, os.remove = real_rename, real_unlink, real_unlink
+            # the held file is expected in the log, nothing else is
+            assert all("busy5.jpg" in x or "used by another process" in x
+                       for x in swallowed if x.startswith("move_to_original")), swallowed
+            swallowed[:] = [x for x in swallowed if not x.startswith("move_to_original")]
         else:
             raise SystemExit(f"unknown scenario {name}")
         settle(app)
@@ -373,7 +423,7 @@ if __name__ == "__main__":
     else:
         failed = 0
         with tempfile.TemporaryDirectory(prefix="nexus-pages-") as directory:
-            for name in args.only or ("scroll", "selection", "drag-out", "photo-merge", "big-list"):
+            for name in args.only or ("scroll", "selection", "drag-out", "photo-merge", "big-list", "busy-original"):
                 case = Path(directory) / name
                 case.mkdir()
                 run = subprocess.run([sys.executable, __file__, "--scenario", name, "--root", str(case)],
