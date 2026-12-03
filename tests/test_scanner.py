@@ -489,7 +489,7 @@ def test_scan_section_end_to_end():
         info = sec._job_info
         assert len(sec.pages) == 3, f"3 fronts kept, 3 blank backs skipped: {sec.pages}"
         assert info["blank"] == 3 and info["straight"] == 3, info
-        assert sec.scan_btn.text() == nexus.t("scan_btn")
+        assert sec.scan_btn.text() == sec.scan_label(), "Stop turns back into Scan (with its F2 hint)"
         assert sec.grid.model().rowCount() == 3, "a card for every page"
         assert _pump(app, lambda: len(sec.grid.model().thumbs) == 3, 20), "every card shows its page"
         assert nexus.ScanSessionStore.load() == sec.pages, "the session is on disk"
