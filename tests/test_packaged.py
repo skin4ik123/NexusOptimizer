@@ -68,6 +68,39 @@ def main(executable):
             assert not list(root.glob(".nexus-*"))
             assert not list((root / "workers").glob("pdf-worker-*"))
             print("PASS test_windowed_packaged_cancel_preserves_files", flush=True)
+
+            # The bundle must carry libtiff (1-bit G4 text scans) and oxipng
+            # (PNG re-optimisation); otherwise both fall back silently.
+            nx.stop_flag.clear()
+            from PIL import ImageChops, ImageDraw
+            text = Image.new("L", (2480, 3508), 250)
+            draw = ImageDraw.Draw(text)
+            for row in range(130):
+                for col in range(0, 2400, 37):
+                    draw.rectangle([col + 10, 40 + row * 26, col + 30 + (row * col) % 9, 49 + row * 26], fill=25)
+            scan, scan_out = root / "scan.pdf", root / "scan_out.pdf"
+            with nx.fitz.open() as document:
+                data = io.BytesIO()
+                text.save(data, "JPEG", quality=88)
+                page = document.new_page(width=595, height=842)
+                page.insert_image(page.rect, stream=data.getvalue())
+                document.save(scan)
+            result = nexus_workers.run_pdf(str(scan), str(scan_out), "smart", 130, 55, False)
+            assert result[1], result
+            with nx.fitz.open(scan_out) as document:
+                xref = document[0].get_images(full=True)[0][0]
+                assert document.xref_get_key(xref, "Filter")[1] == "/CCITTFaxDecode"
+            picture = Image.new("RGB", (900, 700), "white")
+            draw = ImageDraw.Draw(picture)
+            for i in range(60):
+                draw.line((0, i * 12, 900, i * 9), fill=(i * 4, 90, 200 - i * 3), width=2)
+            raw = io.BytesIO()
+            picture.save(raw, "PNG", compress_level=1)
+            with nexus_workers.NexusExecutor(max_workers=1) as executor:
+                better = executor.submit(nx.optimize_png, raw.getvalue(), 2).result(timeout=180)
+            assert len(better) < len(raw.getvalue()), "oxipng did not run in the packaged worker"
+            assert ImageChops.difference(Image.open(io.BytesIO(better)).convert("RGB"), picture).getbbox() is None
+            print("PASS test_windowed_packaged_g4_and_oxipng", flush=True)
         finally:
             nx.stop_flag.clear()
             nexus_workers._runtime.clear()
