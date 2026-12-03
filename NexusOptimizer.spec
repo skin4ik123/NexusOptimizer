@@ -38,6 +38,13 @@ a = Analysis(
     noarchive=False,
 )
 
+# The PyInstaller hook for PyMuPDF 2 collects every data file of the package:
+# about 50 MB of ONNX layout/table models (pymupdf.layout) and the C/C++
+# development files. Nexus Optimizer uses neither; with them the installer
+# grew from 72 to 120 MB. PyMuPDF 1.x shipped no data files at all.
+_UNUSED_DATA = ("pymupdf/layout/", "pymupdf/mupdf-devel/", "pymupdf4llm/")
+a.datas = [d for d in a.datas if not d[0].replace("\\", "/").startswith(_UNUSED_DATA)]
+
 pyz = PYZ(a.pure)
 
 # The PyInstaller splash screen is deliberately unused: there must be exactly

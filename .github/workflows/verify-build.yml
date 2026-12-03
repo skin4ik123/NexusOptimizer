@@ -51,6 +51,9 @@ jobs:
         run: |
           $setup = @(Get-ChildItem artifacts/NexusOptimizer-Setup-*.exe)
           if ($setup.Count -ne 1 -or $setup[0].Length -lt 1000000) { throw 'Missing installer payload' }
+          foreach ($unused in 'pymupdf/layout', 'pymupdf/mupdf-devel', 'pymupdf4llm', 'onnxruntime', 'numpy') {
+            if (Test-Path "dist/NexusOptimizer/_internal/$unused") { throw "Unused component bundled: $unused" }
+          }
           foreach ($arch in 32, 64) {
             $path = "dist/NexusOptimizer/_internal/scan/NexusScan$arch.exe"
             $lines = & $path layout | Out-String
