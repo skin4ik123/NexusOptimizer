@@ -2128,6 +2128,7 @@ def load_settings() -> dict:
         "pdf_dpi": 130, "pdf_quality": 55, "pdf_gray": False,
         "pdf_multi": True, "pdf_move": True,
         "pdf_outdir": "", "pdf_recurse": False, "pdf_workers": "auto",
+        "pdf_rename": "{name}_nexus",
         # Фото
         "img_preset_key": "imgp_bal",
         "img_quality": 78, "img_max_side": 0, "img_format": "JPEG",
@@ -2143,13 +2144,17 @@ def load_settings() -> dict:
         "vid_outdir": "", "vid_recurse": False,
         # Сканер
         "scan_compress": True, "scan_pdf_preset": "",
-        "scan_comp_dpi": 130, "scan_comp_q": 55, "scan_gray": False,
+        "scan_comp_dpi": 130, "scan_comp_q": 68, "scan_gray": False,
         "scan_folder": "", "scan_open_folder": True,
         "rename_template": "{name}_nexus",
     }
     data = load_json(SETTINGS_FILE, {})
     if isinstance(data, dict):
         defaults.update(data)
+        # Up to 3.11 the PDF template lived in "rename_template", which the
+        # photo section overwrote with its own on every run.
+        if "pdf_rename" not in data and isinstance(data.get("rename_template"), str):
+            defaults["pdf_rename"] = data["rename_template"]
     try:
         defaults["pdf_dpi"] = safe_int(defaults.get("pdf_dpi"), 130, 50, 300)
         defaults["pdf_quality"] = safe_int(defaults.get("pdf_quality"), 55, 20, 95)
@@ -2159,7 +2164,7 @@ def load_settings() -> dict:
         defaults["vid_height"] = safe_int(defaults.get("vid_height"), 0, 0, 8700)
         defaults["vid_audio"] = safe_int(defaults.get("vid_audio"), 128, 0, 320)
         defaults["scan_comp_dpi"] = safe_int(defaults.get("scan_comp_dpi"), 130, 50, 300)
-        defaults["scan_comp_q"] = safe_int(defaults.get("scan_comp_q"), 55, 20, 95)
+        defaults["scan_comp_q"] = safe_int(defaults.get("scan_comp_q"), 68, 20, 95)
         defaults["lang"] = "en" if defaults.get("lang") == "en" else "ru"
         if defaults.get("theme") not in ("Dark", "Light", "System"):
             defaults["theme"] = "System"
@@ -5527,7 +5532,7 @@ class PdfSection(BaseSection):
         self.multi_var.set(bool(s.get("pdf_multi", True)))
         self.move_var.set(bool(s.get("pdf_move", True)))
         self.recurse_var.set(bool(s.get("pdf_recurse", False)))
-        self.rename_var.set(s.get("rename_template", "{name}_nexus"))
+        self.rename_var.set(str(s.get("pdf_rename", "{name}_nexus")))
         self._preset_change(self.preset_var.get())
 
     def _collect(self) -> dict:
@@ -5543,7 +5548,7 @@ class PdfSection(BaseSection):
             "pdf_outdir": self._outdir(),
             "pdf_workers": self._workers_setting(),
             "pdf_target_mb": self.target_var.get(),
-            "rename_template": self.rename_var.get(),
+            "pdf_rename": self.rename_var.get(),
             "theme": ctk.get_appearance_mode(),
         })
         return s
@@ -5799,7 +5804,8 @@ class ImageSection(BaseSection):
         self.move_var.set(bool(s.get("img_move", True)))
         self.smart_var.set(bool(s.get("img_smart", True)))
         self.recurse_var.set(bool(s.get("img_recurse", False)))
-        self.rename_var.set(s.get("img_rename") or s.get("rename_template", "{name}_nexus"))
+        # an empty template (keep the original name) is a valid choice
+        self.rename_var.set(str(s.get("img_rename", "{name}_nexus")))
         key = s.get("img_preset_key") or ""
         label = next((lb for lb, v in self.img_presets.items() if v[0] == key), None)
         if label:
@@ -5829,7 +5835,6 @@ class ImageSection(BaseSection):
             "img_target_mb": self.target_var.get(),
             "img_effort": self._effort_map.get(self.effort_var.get(), "balanced"),
             "img_rename": self.rename_var.get(),
-            "rename_template": self.rename_var.get(),
             "theme": ctk.get_appearance_mode(),
         })
         return s
@@ -8255,15 +8260,16 @@ class App(TkinterDnD.DnDWrapper, ctk.CTk):
             while not app_closing.is_set():
                 time.sleep(0.2)
                 now = time.monotonic()
-                late = now - beat[0]
+                last_beat = beat[0]  # one read: the UI may beat right after
+                late = now - last_beat
                 if late > 0.5 and stack is None:
                     frame = sys._current_frames().get(ui_thread)
                     stack = "".join(traceback.format_stack(frame, limit=10)) if frame else "?"
-                    started = beat[0]
+                    started = last_beat
                 elif late <= 0.5 and stack is not None:
-                    if now - last_report > 10:
+                    if now - last_report > 10 and last_beat - started > 0.5:
                         log.info("UI stall %.1f s; UI thread was at:\n%s",
-                                 beat[0] - started, stack)
+                                 last_beat - started, stack)
                         last_report = now
                     stack = None
 

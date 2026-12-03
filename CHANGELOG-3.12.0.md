@@ -13,6 +13,14 @@ Includes everything from 3.11.1 (taskbar icon, smoother window, faster lists, or
 
 - A PDF that cannot be made smaller is recognised before the full page-by-page check of the result: a 300-page text book took 15 s to report "already optimized", now 8 s.
 
+## Settings
+
+- Every setting was re-checked through the real window after these changes (tests/test_settings.py, 90+ checks: all PDF, photo and video profiles, custom values, grey mode, originals, output folder, file names, subfolders, target size, workers, sorting, merge, scanner Save PDF, themes, language, restart).
+- Fixed: the PDF file name template was overwritten by the photo template every time photos were compressed (both used one stored value). PDF now keeps its own; a template saved by 3.11 carries over.
+- Fixed: an empty photo file name template (keep the original name) came back as "{name}_nexus" after a restart.
+- Fixed: the scanner's custom compression quality showed 55 on first start although its form and the Smart profile use 68.
+- Fixed: the freeze log could record short pauses (0.1 s) as freezes.
+
 ## Libraries
 
 - PyMuPDF 2.2 (MuPDF 1.28.6), Pillow 13, CustomTkinter 6, pikepdf 10.18, tkinterdnd2 0.7, FFmpeg 9.0.2 (imageio-ffmpeg 0.8.2), pillow-heif 1.9, new: pyoxipng 9.1 (MIT). Same output sizes for photos and PDFs on the benchmark set; PDF compression 6–10 % faster.
@@ -20,5 +28,7 @@ Includes everything from 3.11.1 (taskbar icon, smoother window, faster lists, or
 
 ## Verification
 
+- tests/test_settings.py: every user setting through the window (also run by the Windows build, with its own FFmpeg).
+- tests/test_packaged.py: the installed program's worker produces 1-bit G4 and runs oxipng (catches a build that left libtiff or oxipng out).
 - tests/test_core.py: 1-bit path (polarity, also for inverted /Decode sources; 300 dpi kept; page matches the original), refusals (blue signature, grey shading, pale pencil, Quality profile), font subsetting with identical text and whole fonts in forms, lossless PNG. Existing scan tests keep checking the JPEG path with a photo block on the page.
 - Benchmark set (Wikimedia Commons photos and scans, IRS forms and a 300-page publication, arXiv papers, generated MFP scans and Word-like PDFs): 69.2 MB → 20.6 MB, previously 22.6 MB.
