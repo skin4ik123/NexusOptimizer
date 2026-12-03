@@ -205,6 +205,8 @@ if __name__ == "__main__":
     parser.add_argument("--root")
     args = parser.parse_args()
     if args.scenario:
+        import faulthandler
+        faulthandler.dump_traceback_later(135, exit=True)   # a hang reports where it is
         scenario(args.scenario, Path(args.root))
     else:
         with tempfile.TemporaryDirectory(prefix="nexus-lifecycle-") as directory:

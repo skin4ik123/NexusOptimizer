@@ -350,6 +350,8 @@ if __name__ == "__main__":
     parser.add_argument("only", nargs="*")
     args = parser.parse_args()
     if args.scenario:
+        import faulthandler
+        faulthandler.dump_traceback_later(210, exit=True)   # a hang reports where it is
         scenario(args.scenario, Path(args.root))
     else:
         failed = 0
@@ -361,7 +363,9 @@ if __name__ == "__main__":
                                      capture_output=True, text=True, timeout=240)
                 if run.returncode:
                     failed += 1
-                    tail = "\n".join((run.stdout + run.stderr).strip().splitlines()[-6:])
+                    lines = (run.stdout + run.stderr).strip().splitlines()
+                    hung = any("Timeout (0:03:30)" in line for line in lines)
+                    tail = "\n".join(lines[-60:] if hung else lines[-6:])
                     print(f"FAIL test_{name.replace('-', '_')}\n{tail}", flush=True)
                 else:
                     print(f"PASS test_{name.replace('-', '_')}", flush=True)
