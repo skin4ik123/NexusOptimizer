@@ -6,7 +6,7 @@ import os
 
 from PySide6.QtCore import (QAbstractListModel, QEasingCurve, QModelIndex, QPoint, QPropertyAnimation, QRect,
                             QRectF, QSize, Qt, QTimer, QVariantAnimation, Property, Signal)
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QGuiApplication, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (QAbstractButton, QAbstractItemView, QFrame, QGraphicsOpacityEffect, QHBoxLayout,
                                QLabel, QListView, QPushButton, QSizePolicy, QStyle, QStyledItemDelegate,
                                QStyleOptionViewItem, QToolButton, QVBoxLayout, QWidget)
@@ -106,8 +106,19 @@ class CommandRow(QWidget):
         fm = QFontMetrics(font)
         return [(fm.horizontalAdvance(b.property("fullText") or "") + 46, 40) for b in self.buttons]
 
+    def set_text(self, btn, text):
+        """Change a label later without breaking the collapsed state."""
+        btn.setProperty("fullText", text)
+        btn.setToolTip(text)
+        self._state = None
+        self.updateGeometry()
+        self._relayout()
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        self._relayout()
+
+    def _relayout(self):
         widths = self._widths()
         available = self.width() - 4 * len(self.buttons) - 8
         labelled = [True] * len(self.buttons)
@@ -544,6 +555,46 @@ class ToastHost:
         if self.above is not None and self.above.isVisible():
             bottom = self.above.mapTo(self.host, QPoint(0, 0)).y() - 12
         bar.move(self.host.width() - bar.width() - 24, max(8, bottom - bar.height()))
+
+
+# ------------------------------------------------------------------ top-level geometry
+def screen_area(widget=None):
+    screen = (widget.screen() if widget is not None else None) or QGuiApplication.primaryScreen()
+    return screen.availableGeometry()
+
+
+def fit_window(win, anchor=None, width=None, height=None, center_on=None):
+    """Keep a top-level window, frame included, on its monitor and clear of
+    the taskbar. As in 3.12, a small screen lowers the minimum size instead of
+    pushing the window off the monitor. Before the first show the frame is
+    unknown and a typical one (16 x 40) is assumed; call again once shown."""
+    area = screen_area(anchor or win)
+    frame, inner = win.frameGeometry(), win.geometry()
+    if win.isVisible() and frame.width() > inner.width():
+        extra_w, extra_h = frame.width() - inner.width(), frame.height() - inner.height()
+    else:
+        extra_w, extra_h = 16, 40
+    max_w, max_h = max(320, area.width() - extra_w), max(240, area.height() - extra_h)
+    wanted = getattr(win, "_wanted_minimum", None)
+    if wanted is None:
+        wanted = win._wanted_minimum = (win.minimumWidth(), win.minimumHeight())
+    win.setMinimumSize(min(wanted[0], max_w), min(wanted[1], max_h))
+    w_, h_ = width or inner.width(), height or inner.height()
+    w_, h_ = max(win.minimumWidth(), min(w_, max_w)), max(win.minimumHeight(), min(h_, max_h))
+    if (w_, h_) != (inner.width(), inner.height()):
+        win.resize(w_, h_)
+    frame = win.frameGeometry()
+    fw, fh = max(frame.width(), w_ + (extra_w if not win.isVisible() else 0)), \
+        max(frame.height(), h_ + (extra_h if not win.isVisible() else 0))
+    if center_on is not None:
+        c = center_on.frameGeometry().center()
+        x, y = c.x() - fw // 2, c.y() - fh // 2
+    else:
+        x, y = frame.left(), frame.top()
+    x = max(area.left(), min(x, area.right() + 1 - fw))
+    y = max(area.top(), min(y, area.bottom() + 1 - fh))
+    if (x, y) != (frame.left(), frame.top()):
+        win.move(x, y)
 
 
 # ------------------------------------------------------------------ file list

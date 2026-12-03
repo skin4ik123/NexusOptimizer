@@ -5,6 +5,7 @@ import os
 from datetime import datetime, timedelta
 
 from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtGui import QFont, QFontMetrics
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea,
                                QVBoxLayout, QWidget)
 
@@ -40,6 +41,13 @@ class Segmented(QFrame):
             self.group.addButton(b)
             self.buttons[value] = b
             lay.addWidget(b)
+        # the checked segment is semibold: size every segment for that, or its label is cut
+        bold = QFont(THEME.family or self.font().family())
+        bold.setPixelSize(14)
+        bold.setWeight(QFont.Weight.DemiBold)
+        metrics = QFontMetrics(bold)
+        for b in self.buttons.values():
+            b.setMinimumWidth(metrics.horizontalAdvance(b.text()) + 32)
         self.restyle()
 
     def set(self, value):

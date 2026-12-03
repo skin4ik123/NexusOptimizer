@@ -459,7 +459,10 @@ class ScanSection(Page, SectionCore):
         head.addStretch(1)
         self.recovery_button = w.button(t("recovery_pages"), "page_off", subtle=True)
         self.recovery_button.clicked.connect(self.show_recovery)
-        head.addWidget(self.recovery_button)
+        self.recovery_row = w.CommandRow()   # collapses to its icon on a narrow window
+        self.recovery_row.add_stretch()
+        self.recovery_row.add(self.recovery_button)
+        head.addWidget(self.recovery_row)
         right.layout().addLayout(head)
         self.grid = PageGrid(self)
         self.grid.selectionModel().selectionChanged.connect(self._selection_changed)
@@ -698,8 +701,7 @@ class ScanSection(Page, SectionCore):
     def update_recovery(self):
         count = len(core.ScanSessionStore.recovery()) + len(self._transient_recovery)
         text = t("recovery_count").format(n=count) if count else t("recovery_pages")
-        self.recovery_button.setText(text)
-        w.fit_button(self.recovery_button)
+        self.recovery_row.set_text(self.recovery_button, text)
 
     def show_recovery(self):
         from nexus_ui.dialogs import RecoveryDialog

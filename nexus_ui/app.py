@@ -340,6 +340,9 @@ class MainWindow(QWidget, TaskHost):
                 x, y = int(match.group(3)), int(match.group(4))
                 screen = QGuiApplication.screenAt(QPoint(x + 40, y + 20)) or screen
         area = screen.availableGeometry()
+        wanted = getattr(self, "_wanted_minimum", None) or (self.minimumWidth(), self.minimumHeight())
+        self._wanted_minimum = wanted
+        self.setMinimumSize(min(wanted[0], max(320, area.width() - 16)), min(wanted[1], max(240, area.height() - 40)))
         width = max(self.minimumWidth(), min(width, area.width() - 16))
         height = max(self.minimumHeight(), min(height, area.height() - 40))
         if x is None or not area.adjusted(-8, -8, 8, 8).intersects(QRect(x, y, width, height)):
@@ -354,19 +357,7 @@ class MainWindow(QWidget, TaskHost):
         """The frame (title bar, borders) is known only once the window is
         shown: shrink and move it so the whole window is on its monitor and
         clear of the taskbar."""
-        screen = self.screen() or QGuiApplication.primaryScreen()
-        area = screen.availableGeometry()
-        frame, inner = self.frameGeometry(), self.geometry()
-        extra_w, extra_h = frame.width() - inner.width(), frame.height() - inner.height()
-        width = max(self.minimumWidth(), min(inner.width(), area.width() - extra_w))
-        height = max(self.minimumHeight(), min(inner.height(), area.height() - extra_h))
-        if (width, height) != (inner.width(), inner.height()):
-            self.resize(width, height)
-        frame = self.frameGeometry()
-        x = max(area.left(), min(frame.left(), area.right() + 1 - frame.width()))
-        y = max(area.top(), min(frame.top(), area.bottom() + 1 - frame.height()))
-        if (x, y) != (frame.left(), frame.top()):
-            self.move(x, y)
+        w.fit_window(self)
 
     def save_geometry(self):
         if self.isMaximized() or self.isMinimized():

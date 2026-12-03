@@ -24,14 +24,21 @@ t = core.t
 
 
 def _center(dialog, parent, width, height):
-    dialog.resize(width, height)
     top = parent.window() if parent is not None else None
-    if top is not None:
-        geo = top.frameGeometry()
-        dialog.move(geo.center().x() - width // 2, geo.center().y() - height // 2)
+    w.fit_window(dialog, top, width, height, center_on=top)
 
 
-class ComparisonDialog(QDialog):
+class _FittedDialog(QDialog):
+    """Re-checks its place once the real frame size is known."""
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not getattr(self, "_fitted", False):
+            self._fitted = True
+            QTimer.singleShot(0, lambda: w.fit_window(self, self.parentWidget()))
+
+
+class ComparisonDialog(_FittedDialog):
     """Before / after of the first selected file with the current settings.
     PDF pages are rendered by a headless worker; nothing native runs here."""
 
@@ -203,7 +210,7 @@ class ComparisonDialog(QDialog):
         super().closeEvent(event)
 
 
-class RecoveryDialog(QDialog):
+class RecoveryDialog(_FittedDialog):
     """Scans the program set aside (blank, failed, interrupted): restore them
     into the session or save the received originals."""
 

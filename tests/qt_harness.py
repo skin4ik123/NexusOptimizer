@@ -6,12 +6,14 @@ import sys
 import time
 
 if sys.platform != "win32" and not os.environ.get("QT_QPA_PLATFORM"):
-    # headless, with a Full HD screen (the default offscreen screen is 800 x 600)
+    # headless, with a Full HD screen (the default offscreen screen is 800 x 600);
+    # NEXUS_TEST_SCREEN=1024x720 checks a small monitor
     import tempfile as _tempfile
-    _config = os.path.join(_tempfile.gettempdir(), "nexus-offscreen-screen.json")
+    _w, _h = (os.environ.get("NEXUS_TEST_SCREEN") or "1920x1080").split("x")
+    _config = os.path.join(_tempfile.gettempdir(), f"nexus-offscreen-screen-{_w}x{_h}.json")
     with open(_config, "w", encoding="utf-8") as _f:
-        _f.write('{"screens":[{"name":"S1","x":0,"y":0,"width":1920,"height":1080,'
-                 '"logicalDpi":96,"logicalDpiX":96,"logicalDpiY":96,"dpr":1}]}')
+        _f.write('{"screens":[{"name":"S1","x":0,"y":0,"width":%d,"height":%d,'
+                 '"logicalDpi":96,"logicalDpiX":96,"logicalDpiY":96,"dpr":1}]}' % (int(_w), int(_h)))
     os.environ["QT_QPA_PLATFORM"] = "offscreen:configfile=" + _config
 
 
