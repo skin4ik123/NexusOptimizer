@@ -7,13 +7,14 @@ does:
 * the paper: the scan with the text painted out, at about 100 dpi (JPEG);
 * black text in one grey through its mask, and coloured ink (stamps,
   signatures, pen) through a mask of its own with one colour per ~1 mm
-  block at 25 dpi (JPEG), so black stays black and a blue stamp stays blue.
+  block at 25 dpi (JPEG 4:4:4), so black stays black and a blue stamp stays blue.
 
 Only pages that are mostly white paper are taken. Tinted or aged paper,
 photographs and anything the layers would not reproduce stay with the
 ordinary JPEG path: every result is rendered back at reading size and
 compared with the scan, and it must be at least as faithful as the JPEG it
-replaces. Pillow only (no numpy), so it runs in the PDF worker's thread pool.
+replaces, over the whole page and in every ~5 mm square in colour (a photo
+or a coloured field covers too little of a page to move its mean). Pillow only (no numpy), so it runs in the PDF worker's thread pool.
 """
 from __future__ import annotations
 
@@ -30,6 +31,8 @@ MAX_PAPER_CHROMA = 18         # tinted paper stays JPEG
 MIN_PAPER_SHARE = 0.50        # at least half the page is bare paper
 MAX_PHOTO_SHARE = 0.02        # flat mid-tones (photographs, shading)
 COLOUR_CHROMA = 40            # ink this colourful is a stamp, signature or pen
+TILE = 16                     # fidelity is also checked in ~5 mm squares (at VIEW_DPI)
+TILE_RATIO, TILE_SLACK = 1.5, 8   # a square may not look worse than 1.5 x the JPEG's error + 8
 
 
 def _percentile(hist, q):
@@ -69,10 +72,40 @@ def _grow(mask, radius):
     return out
 
 
-def _jpeg(img, quality):
+def _jpeg(img, quality, full_colour=False):
     buf = io.BytesIO()
-    img.save(buf, "JPEG", quality=quality, optimize=True)
+    # 4:4:4 keeps thin coloured lines and small colour areas their own colour;
+    # the default 4:2:0 averages colour over 2 x 2 pixels and mixes neighbours
+    # (a red seal next to blue text turned purple)
+    img.save(buf, "JPEG", quality=quality, optimize=True, subsampling=0 if full_colour else 2)
     return buf.getvalue()
+
+
+def _fill_under_ink(small, keep, fallback, radius=4):
+    """The paper layer under the text: each pixel the ink covered takes the
+    colour of the paper right around it (normalised box average of uncovered
+    pixels), so text in a highlighter band or on a coloured field leaves no
+    white halo. Where no uncovered pixel is near, the paper estimate stays."""
+    premultiplied = ImageChops.multiply(small, keep.convert(small.mode))
+    num = premultiplied.filter(ImageFilter.BoxBlur(radius))
+    den = keep.filter(ImageFilter.BoxBlur(radius))
+    bands = [ImageMath.lambda_eval(
+        lambda a: (a["n"] * 255) / (a["d"] + 0.0001) * (a["d"] > 10) + a["f"] * (a["d"] <= 10),
+        n=n, d=den, f=f).convert("L") for n, f in zip(num.split(), fallback.split())]
+    filled = Image.merge(small.mode, bands) if len(bands) > 1 else bands[0]
+    return Image.composite(small, filled, keep)
+
+
+def _tile_errors(shown, scan):
+    """Mean of the worst colour channel's difference in every TILE square,
+    after a 3 x 3 blur of both: the staircase of 1-bit letter edges (a 200 dpi
+    mask) is not a difference anyone sees, flat patches on a photo are."""
+    shown, scan = shown.filter(ImageFilter.BoxBlur(1)), scan.filter(ImageFilter.BoxBlur(1))
+    channels = ImageChops.difference(shown, scan).split()
+    worst = channels[0]
+    for channel in channels[1:]:
+        worst = ImageChops.lighter(worst, channel)
+    return worst.reduce(TILE) if min(worst.size) >= TILE else worst.reduce(max(1, min(worst.size)))
 
 
 def g4_stream(bw) -> Optional[tuple]:
@@ -136,11 +169,19 @@ def encode(img, dpi: float, budget: int, bg_dpi: float = 100, bg_quality: int = 
     weak = weak.point(lambda d: 255 if d else 0)
     ink = ImageChops.darker(weak, _grow(strong, 2))
 
-    # Paper layer: ink painted over with the paper colour, at ~100 dpi.
-    paper_full = paper.resize((width, height), Image.Resampling.BILINEAR)
+    # Paper layer at ~100 dpi: under the ink, the colour of the paper around it.
     bg_step = max(1, round(dpi / max(50.0, bg_dpi)))
-    background = Image.composite(paper_full, img, _grow(ink, 2)).reduce(bg_step)
-    bg_data = _jpeg(background, bg_quality)
+    keep = ImageChops.invert(_grow(ink, 2)).reduce(bg_step)          # share of paper per pixel
+    keep = keep.point(lambda v: 255 if v > 230 else (0 if v < 60 else v))
+    small = img.reduce(bg_step) if bg_step > 1 else img
+    background = _fill_under_ink(small, keep, paper.resize(small.size, Image.Resampling.BILINEAR))
+    colourful = False
+    if background.mode == "RGB":
+        r, g, b = background.split()
+        spread = ImageChops.subtract(ImageChops.lighter(ImageChops.lighter(r, g), b),
+                                     ImageChops.darker(ImageChops.darker(r, g), b))
+        colourful = sum(spread.histogram()[30:]) > spread.size[0] * spread.size[1] * 0.002
+    bg_data = _jpeg(background, bg_quality, full_colour=colourful)
 
     # Black text and coloured ink (stamps, signatures, pen) get separate
     # masks: black stays black, and a stamp's blue never mixes with the text
@@ -180,7 +221,7 @@ def encode(img, dpi: float, budget: int, bg_dpi: float = 100, bg_quality: int = 
             m=band, c=cover, i=mean).convert("L")
             for band, mean in zip(inked.reduce(fg_step).split(), mean_ink)]
         foreground = Image.merge("RGB", bands)
-        fg_data = _jpeg(foreground, fg_quality)
+        fg_data = _jpeg(foreground, max(fg_quality, 70), full_colour=True)   # a few KB
 
     # Masks: the highest resolution within the budget.
     def mask_at(source, mask_dpi):
@@ -225,6 +266,22 @@ def encode(img, dpi: float, budget: int, bg_dpi: float = 100, bg_quality: int = 
         # 5 %: shrinking both to reading size shifts letter edges by a fraction
         # of a pixel, which is noise rather than a difference anyone sees
         if mean > other_mean * 1.05 + 0.3 or peak > other_peak + 12:
+            return None
+        # ...and nowhere on the page, in colour: a passport photo or a coloured
+        # field covers a few per cent of the page, so ruining it hardly moves
+        # the page's mean, but its squares give it away
+        scan_rgb = img.convert("RGB").reduce(view_step) if view_step > 1 else img.convert("RGB")
+        shown_rgb = background.convert("RGB").resize(view.size, Image.Resampling.BILINEAR)
+        if tint is not None:
+            shown_rgb = Image.composite(foreground.convert("RGB").resize(view.size, Image.Resampling.BILINEAR),
+                                        shown_rgb, cover_of(tint[0]))
+        shown_rgb = Image.composite(Image.new("RGB", view.size, (ink_level,) * 3), shown_rgb, cover_of(text[0]))
+        with Image.open(io.BytesIO(compare_jpeg)) as other:
+            other_rgb = other.convert("RGB").resize(view.size, Image.Resampling.BOX)
+        mine, theirs = _tile_errors(shown_rgb, scan_rgb), _tile_errors(other_rgb, scan_rgb)
+        worse = ImageMath.lambda_eval(lambda a: (a["m"] > a["t"] * TILE_RATIO + TILE_SLACK) * 255,
+                                      m=mine, t=theirs).convert("L")
+        if worse.getbbox() is not None:
             return None
     return {
         "text": {"data": text[1][0], "size": text[0].size, "black_is_1": text[1][1]},

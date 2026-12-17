@@ -677,6 +677,95 @@ def test_office_scan_becomes_crisp_layers_under_100kb():
         assert not _text_masks(tout), "tinted paper stays a JPEG"
 
 
+def _colour_scan_pdf(path, photo=True, highlight=False):
+    """A 300 dpi A4 scan with invented data: text, and either a continuous-tone
+    portrait over a light coloured guilloche (an ID page) or yellow highlighter
+    bands across the text."""
+    import math
+    from PIL import Image, ImageChops, ImageDraw, ImageFilter
+    fitz = _fitz()
+    doc, a4 = _a4_doc()
+    page = doc.new_page(width=a4.width, height=a4.height)
+    for i in range(30):
+        page.insert_text((60, 80 + i * 18), f"SAMPLE {i:02d}  specimen record entry with invented data", fontsize=11)
+    pix = page.get_pixmap(dpi=300)
+    doc.close()
+    img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+    draw = ImageDraw.Draw(img)
+    if photo:
+        for k, colour in enumerate([(235, 225, 170), (200, 225, 235), (240, 205, 215)] * 4):
+            draw.line([(x, 2300 + 300 * math.sin(x / (40 + k * 3) + k)) for x in range(900, 2400, 3)], fill=colour, width=3)
+        # a textured portrait like a real photo (a smooth one is caught as "flat grey")
+        face = Image.radial_gradient("L").resize((560, 750)).point(lambda v: 60 + v * 0.6)
+        shade = ImageDraw.Draw(face)
+        shade.ellipse((60, -80, 500, 260), fill=45)            # dark hair
+        shade.ellipse((150, 300, 230, 360), fill=70)           # eyes
+        shade.ellipse((330, 300, 410, 360), fill=70)
+        shade.rectangle((0, 600, 560, 750), fill=55)           # dark jacket
+        texture = Image.effect_noise((560, 750), 90).convert("L").filter(ImageFilter.GaussianBlur(5)).point(lambda v: 128 + (v - 128) * 4)
+        face = ImageChops.add(face, texture, 1, -128)
+        img.paste(face.convert("RGB"), (250, 2050))
+    if highlight:
+        band = Image.new("RGB", img.size, "white")
+        bands = ImageDraw.Draw(band)
+        for row in (3, 4, 10, 17):
+            top = int((80 + row * 18 - 11) * 300 / 72)
+            bands.rectangle((240, top, 2150, top + 60), fill=(255, 238, 85))
+        img = ImageChops.multiply(img, band)
+    img = ImageChops.multiply(img, Image.new("RGB", img.size, (247, 247, 245)))
+    img = Image.blend(img, Image.effect_noise(img.size, 18).convert("RGB"), 0.03).filter(ImageFilter.GaussianBlur(0.7))
+    doc, a4 = _a4_doc()
+    doc.new_page(width=a4.width, height=a4.height).insert_image(a4, stream=_jpeg(img, 90))
+    doc.save(path)
+    doc.close()
+
+
+def test_photo_and_colour_on_a_scan_are_not_damaged():
+    """A scanned ID page (portrait, coloured guilloche) is not split into text
+    and paper layers: the portrait's dark areas would become flat ink and the
+    colours would fade. It stays a JPEG and the portrait looks like the scan."""
+    if not nexus.HAS_G4:
+        print("SKIP layers: Pillow without libtiff")
+        return
+    from PIL import ImageChops
+    fitz = _fitz()
+    with tempfile.TemporaryDirectory() as d:
+        src, out = os.path.join(d, "id.pdf"), os.path.join(d, "id_out.pdf")
+        _colour_scan_pdf(src, photo=True)
+        _i, ok, msg, _o, _n = _compress(src, out, "smart", threads=2)
+        assert ok, msg
+        assert not _text_masks(out), "a scan with a photo stays a JPEG"
+        def portrait(path):
+            with fitz.open(path) as doc:
+                pix = doc[0].get_pixmap(dpi=75, clip=fitz.Rect(60, 492, 194, 672))
+            from PIL import Image
+            return Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+        hist = ImageChops.difference(portrait(src), portrait(out)).convert("L").histogram()
+        assert sum(i * c for i, c in enumerate(hist)) / sum(hist) < 8, "the portrait changed"
+
+
+def test_highlighter_keeps_its_colour_in_layers():
+    """Text with highlighter bands still becomes layers, and the bands keep
+    their yellow: under the letters the paper layer takes the band's colour
+    (no white halo) and colour is not averaged over 2 x 2 pixels."""
+    if not nexus.HAS_G4:
+        print("SKIP layers: Pillow without libtiff")
+        return
+    fitz = _fitz()
+    with tempfile.TemporaryDirectory() as d:
+        src, out = os.path.join(d, "hl.pdf"), os.path.join(d, "hl_out.pdf")
+        _colour_scan_pdf(src, photo=False, highlight=True)
+        _i, ok, msg, _o, _n = _compress(src, out, "smart", threads=2)
+        assert ok, msg
+        assert _text_masks(out), "highlighted text on white paper becomes layers"
+        def yellow(path):
+            with fitz.open(path) as doc:
+                pix = doc[0].get_pixmap(dpi=100, clip=fitz.Rect(70, 125, 300, 129))   # inside row 3's band
+            s = pix.samples
+            return sum((s[i] + s[i + 1]) / 2 - s[i + 2] for i in range(0, len(s), 3)) / (len(s) // 3)
+        assert yellow(out) > yellow(src) - 10, (yellow(src), yellow(out))
+
+
 def test_pdf_fonts_are_subset_but_form_fonts_stay_whole():
     """An embedded whole font shrinks to the glyphs in use with identical
     text; a PDF with form fields keeps its fonts whole."""
