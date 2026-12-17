@@ -64,7 +64,7 @@ from nexus_labels import LABELS
 _PDF_WORKER_MODE = "--nexus-pdf-worker" in sys.argv
 
 APP_NAME = "Nexus Optimizer"
-APP_VERSION = "4.0.2"
+APP_VERSION = "4.0.3"
 APP_AUTHOR = "Artur Yurchuk"
 APP_CREDIT = f"Crafted by {APP_AUTHOR}"
 
