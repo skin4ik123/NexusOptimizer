@@ -137,6 +137,9 @@ class SettingsPage(ScrollPage):
             busy.show_toast(t("other_task_running"), "warn")
             self.lang_seg.set(core.LANG)
             return
+        if not self.app.can_rebuild():
+            self.lang_seg.set(core.LANG)
+            return
         for section in self.app._sections.values():
             collect = getattr(section, "collect_settings", None)
             if collect:
@@ -147,7 +150,7 @@ class SettingsPage(ScrollPage):
         settings = core.load_settings()
         settings["lang"] = new
         core.save_settings(settings)
-        self.app.rebuild()
+        self.app.rebuild(prepared=True)
 
     def _on_theme(self, mode):
         settings = core.load_settings()

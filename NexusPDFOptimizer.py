@@ -64,7 +64,7 @@ from nexus_labels import LABELS
 _PDF_WORKER_MODE = "--nexus-pdf-worker" in sys.argv
 
 APP_NAME = "Nexus Optimizer"
-APP_VERSION = "4.0.3"
+APP_VERSION = "4.1.0"
 APP_AUTHOR = "Artur Yurchuk"
 APP_CREDIT = f"Crafted by {APP_AUTHOR}"
 
@@ -1403,23 +1403,36 @@ def kill_active_processes():
     """Принудительно остановить FFmpeg и др. дочерние процессы."""
     with _active_procs_lock:
         procs = list(_active_procs)
-    for p in procs:
-        try:
-            if p.poll() is None:
-                p.terminate()
-        except Exception:
-            pass
-    time.sleep(0.4)
-    for p in procs:
-        try:
-            if p.poll() is None:
-                p.kill()
-            p.wait(timeout=1)
-        except Exception:
-            pass
-    with _active_procs_lock:
-        _active_procs.clear()
+    if not procs:
+        return
 
+    def terminate():
+        for proc in procs:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+            except OSError:
+                pass
+        deadline = time.monotonic() + 0.4
+        for proc in procs:
+            try:
+                proc.wait(timeout=max(0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            except OSError:
+                pass
+            finally:
+                _unregister_proc(proc)
+
+    # Only the captured handles belong to the old operation. A later batch
+    # can register more children while these are exiting.
+    thread = threading.Thread(target=terminate, name="nexus-stop", daemon=True)
+    thread.start()
+    return thread
 
 # -------------------- FFmpeg --------------------
 
@@ -1798,10 +1811,10 @@ def _run_ff(cmd: List[str], label: str, duration: float, progress_cb) -> Tuple[i
 
 def process_video(inp: str, out: str, codec: str, crf: int, preset: str,
                   max_height: int, audio_kbps: int, container: str = "MP4",
-                  use_hw: bool = True, progress_cb=None, strip_metadata: bool = True):
+                  use_hw: bool = True, progress_cb=None, strip_metadata: bool = True, encoder_cb=None):
     return nexus_media.compress_video(sys.modules[__name__], inp, out, codec, crf,
                                       preset, max_height, audio_kbps, container,
-                                      use_hw, progress_cb, strip_metadata)
+                                      use_hw, progress_cb, strip_metadata, encoder_cb)
 
 
 # -------------------- utils --------------------
@@ -2152,67 +2165,75 @@ def _rename_patiently(src: str, dst: str, patience: float = 2.0) -> None:
             delay = min(delay * 2, 0.4)
 
 
-def protect_original(input_path: str, patience: float = 2.0) -> bool:
-    """Если не перемещаем в original/ — переименовать с префиксом _original_."""
+def output_key(path):
+    return os.path.normcase(os.path.realpath(path))
+
+
+def next_output(path, reserved=None, first=2):
+    """Keep outputs, fallback names and archived inputs in one namespace."""
+    stem, ext = os.path.splitext(path)
+    candidate = path
+    while os.path.lexists(candidate) or (reserved is not None and output_key(candidate) in reserved):
+        candidate = f"{stem}_{first}{ext}"
+        first += 1
+    if reserved is not None:
+        reserved.add(output_key(candidate))
+    return candidate
+
+
+def original_destination(path: str, move: bool, reserved=None) -> str:
+    directory, name = os.path.split(path)
+    if move:
+        directory = os.path.join(directory, "original")
+    elif name.startswith("_original_"):
+        return path
+    else:
+        name = "_original_" + name
+    return next_output(os.path.join(directory, name), reserved, first=1)
+
+
+def archive_original(path: str, move: bool, patience: float = 2.0, reserved=None) -> str | None:
+    """Return the actual retained path, including a collision suffix."""
     try:
-        if not os.path.isfile(input_path):
-            return False
-        d = os.path.dirname(input_path)
-        name = os.path.basename(input_path)
-        if name.startswith("_original_"):
-            return True
-        new_name = "_original_" + name
-        dest = os.path.join(d, new_name)
-        if os.path.exists(dest):
-            stem, ext = os.path.splitext(name)
-            i = 1
-            while os.path.exists(os.path.join(d, f"_original_{stem}_{i}{ext}")):
-                i += 1
-            dest = os.path.join(d, f"_original_{stem}_{i}{ext}")
-        _rename_patiently(input_path, dest, patience)
-        return True
-    except Exception as e:
-        _log_exc("protect_original", e)
-        return False
+        if not os.path.isfile(path):
+            return None
+        dest = original_destination(path, move, reserved)
+        if dest != path:
+            if move:
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+            _rename_patiently(path, dest, patience)
+        return dest
+    except Exception as error:
+        if reserved is not None and "dest" in locals() and dest != path:
+            reserved.discard(output_key(dest))
+        _log_exc("move_to_original" if move else "protect_original", error)
+        return None
+
+
+def protect_original(input_path: str, patience: float = 2.0) -> bool:
+    return archive_original(input_path, False, patience) is not None
 
 
 def move_to_original(path: str, patience: float = 2.0) -> bool:
-    try:
-        d = os.path.dirname(path)
-        name = os.path.basename(path)
-        od = os.path.join(d, "original")
-        os.makedirs(od, exist_ok=True)
-        dest = os.path.join(od, name)
-        if os.path.exists(dest):
-            stem, ext = os.path.splitext(name)
-            i = 1
-            while os.path.exists(os.path.join(od, f"{stem}_{i}{ext}")):
-                i += 1
-            dest = os.path.join(od, f"{stem}_{i}{ext}")
-        _rename_patiently(path, dest, patience)
-        return True
-    except Exception as e:
-        _log_exc("move_to_original", e)
-        return False
+    return archive_original(path, True, patience) is not None
 
 
-def finalize_output(inp: str, out: str, move: bool) -> Tuple[bool, str]:
-    """Убрать исходник в сторону и опубликовать результат.
-    Возвращает (исходник сохранён, фактический путь результата)."""
-    preserved = move_to_original(inp) if move else protect_original(inp)
-    if out and ".__nexus_tmp__" in out and os.path.isfile(out):
-        final = out.replace(".__nexus_tmp__", "")
-        if os.path.exists(final):
-            # Neither a failed backup nor a competing new file can authorise
-            # deletion. Publish the completed result under a distinct name.
+def finalize_output(inp: str, out: str, move: bool, *, restore_name=False, reserved=None):
+    """Publish a completed file. Do not start moving originals after Stop."""
+    original = inp if stop_flag.is_set() else archive_original(inp, move, reserved=reserved)
+    if restore_name:
+        # With an empty template the encoder writes to a separate sibling.
+        # Never strip marker-like text from a user's directory or filename.
+        final = inp
+        if os.path.lexists(final):
             stem, extension = os.path.splitext(final)
-            final = unique_out_path(stem + "_nexus" + extension)
+            final = next_output(stem + "_nexus" + extension, reserved)
         try:
             os.rename(out, final)
             out = final
         except OSError as error:
             _log_exc("publish completed result", error)
-    return preserved, out
+    return original, out
 
 
 def merge_pdfs(paths: List[str], output_pdf: str, progress_cb=None):
@@ -3287,6 +3308,7 @@ def _pdf_encode_job(job: dict):
     buf = io.BytesIO()
     jpeg_img.save(buf, "JPEG", quality=job["quality"], optimize=True)
     data, mode, w, h = buf.getvalue(), jpeg_img.mode, jpeg_img.size[0], jpeg_img.size[1]
+    del img, jpeg_img, buf  # keep only the scan needed by the layered encoder
     if bilevel and len(bilevel[0]) < len(data):
         data, mode, (w, h) = bilevel[0], bilevel[1], bilevel[2]
     elif scan is not None and job.get("layers"):
@@ -3296,7 +3318,8 @@ def _pdf_encode_job(job: dict):
             scan = scan.convert("L")
         try:
             layers = nexus_mrc.encode(scan, job["bw_dpi"], job["budget"], job["bg_dpi"], job["bg_quality"],
-                                      compare_jpeg=data)
+                                      compare_jpeg=data,
+                                      max_bytes=min(len(data), job["old_len"] * PDF_IMG_WORTH))
         except Exception as e:
             _log_exc("pdf layered scan", e)
             layers = None
@@ -3462,6 +3485,33 @@ def _pdf_apply_layers(doc, xref: int, layers: dict, keep_cs: str = ""):
     doc.update_stream(xref, " ".join(content).encode("ascii"), compress=0)
 
 
+def _pdf_encode_memory(job: dict) -> int:
+    """Estimated peak bytes for one job, including Pillow working buffers.
+
+    At 300 dpi a colour A4 page has ~25 MiB of raw samples, but the layered
+    encoder needs ~150 MiB with its split channels, masks and colour planes.
+    Count the larger of the decode and encode stages, not just queued bytes.
+    """
+    size = (job["w"], job["h"])
+    pixels = size[0] * size[1]
+    bpp = 1 if job["n"] == 1 else 4  # Pillow stores RGB in four bytes
+    image = pixels * bpp
+    decode = len(job["samples"]) + image
+    target = (job["new_w"], job["new_h"])
+    resize = image + (target[0] * target[1] * bpp if size != target else 0)
+    scan = job.get("bilevel")
+    if not scan:
+        return max(decode, resize)
+    scan_pixels = scan[0] * scan[1]
+    if tuple(scan) != size:
+        resize += scan_pixels * bpp
+    # The full-colour path needs ~18 bytes/pixel, including the RGB scan.
+    # Greyscale and G4 avoid the split RGB bands and colour ink buffers.
+    colour_layers = job.get("layers") and job["n"] == 3 and not job["gray"]
+    encode = scan_pixels * (18 if colour_layers else 12)
+    return max(decode, resize, encode)
+
+
 def _pdf_recompress_images(doc, target_dpi: int, quality: int, force_gray: bool,
                            threads: int = 1, progress=None, inspection=None,
                            bilevel: bool = False) -> Tuple[int, int]:
@@ -3513,7 +3563,8 @@ def _pdf_recompress_images(doc, target_dpi: int, quality: int, force_gray: bool,
                 estimate = int(inspection.xref_get_key(xref, "Width")[1]) * int(inspection.xref_get_key(xref, "Height")[1]) * 4
             except (ValueError, TypeError):
                 estimate = 0
-            while pending and state["inflight"] + estimate > inflight_limit:
+            # The native pixmap and the copied samples coexist during decode.
+            while pending and state["inflight"] + 2 * estimate > inflight_limit:
                 drain_one()
             if estimate > available_memory() * 0.50:
                 finish(xref, None, 0, "")
@@ -3529,7 +3580,7 @@ def _pdf_recompress_images(doc, target_dpi: int, quality: int, force_gray: bool,
                 continue
             keep_cs = job.pop("keep_cs")
             opaque_mask = job.pop("opaque_mask")
-            size = len(job["samples"])
+            size = _pdf_encode_memory(job)
             state["inflight"] += size
             if pool is None:
                 try:
@@ -3565,6 +3616,28 @@ def _pdf_subset_fonts(doc) -> None:
         _log_exc("subset fonts", error)
 
 
+def _pdf_page_contrast(page, matrix) -> Tuple[int, int]:
+    """Contrast over the full render and over fully covered pixels only.
+
+    A 595 pt page at half scale ends at 297.5 pixels. MuPDF blends the
+    partial column with white, making a solid black page look non-uniform.
+    Keep the original whole-page check too, so real edge marks still count.
+    """
+    pix = page.get_pixmap(matrix=matrix, colorspace=fitz.csGRAY, alpha=False)
+    if not pix.width or not pix.height:
+        return 0, 0
+    image = Image.frombuffer("L", (pix.width, pix.height), pix.samples, "raw", "L", pix.stride, 1)
+    low, high = image.getextrema()
+    full = high - low
+    bounds = page.rect * matrix
+    box = (max(0, math.ceil(bounds.x0) - pix.x), max(0, math.ceil(bounds.y0) - pix.y),
+           min(pix.width, math.floor(bounds.x1) - pix.x), min(pix.height, math.floor(bounds.y1) - pix.y))
+    if box == (0, 0, pix.width, pix.height) or box[2] <= box[0] or box[3] <= box[1]:
+        return full, full
+    low, high = image.crop(box).getextrema()
+    return full, high - low
+
+
 def _pdf_output_ok(path: str, pages_expected: int, source: str = None) -> bool:
     """Validate pages, live image streams and searchable content after saving.
     A page count alone accepts PDFs whose picture streams have disappeared."""
@@ -3593,9 +3666,9 @@ def _pdf_output_ok(path: str, pages_expected: int, source: str = None) -> bool:
                         zoom = min(0.5, 2048 / max(before.rect.width, before.rect.height,
                                                   after.rect.width, after.rect.height))
                         matrix = fitz.Matrix(zoom, zoom)
-                        a = before.get_pixmap(matrix=matrix, colorspace=fitz.csGRAY, alpha=False).samples
-                        b = after.get_pixmap(matrix=matrix, colorspace=fitz.csGRAY, alpha=False).samples
-                        if a and b and max(a) - min(a) >= 16 and max(b) - min(b) < 4:
+                        a = _pdf_page_contrast(before, matrix)
+                        b = _pdf_page_contrast(after, matrix)
+                        if any(old >= 16 and new < 4 for old, new in zip(a, b)):
                             return False
             return True
     except Exception as e:

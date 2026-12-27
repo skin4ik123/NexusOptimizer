@@ -1,0 +1,31 @@
+Nexus Optimizer 4.1.0 · Windows x64
+
+Распакуйте весь каталог в отдельную папку. Запустите NexusOptimizer.exe.
+Не запускайте программу прямо из архива. Установка Python не требуется.
+Настройки и история хранятся в профиле Windows. При обновлении распаковывайте
+новую версию в отдельный каталог. Сохраните страницы сканера перед закрытием.
+
+Extract the whole folder and run NexusOptimizer.exe. Settings and history are
+stored in the Windows user profile. Use a new directory when upgrading.
+For scanning, the scanner's WIA or TWAIN driver must be installed separately.
+
+The portable host loads the local CPython 3.13.17 embeddable distribution.
+The Python application and scanner sources are in app. The portable host
+source, version pins, icon and MinGW-w64 build script are in app/portable.
+The launcher starts only app/NexusPDFOptimizer.py. The bundled interpreter
+uses the search paths listed in runtime/python313._pth.
+The package includes the Qt Widgets subset, without the Qt development tools
+and QML. Optional PyMuPDF AI and layout components are omitted.
+Twain managers are in app/scanner/out/x86 and x64. For a scanner rebuild,
+copy each TWAINDSM.dll to app/scanner/twain in its matching x86 or x64 folder.
+
+Nexus Optimizer is distributed under AGPL-3.0. See LICENSE and
+THIRD_PARTY_NOTICES.md. CPython terms are in runtime/LICENSE.txt.
+Wheel licenses are retained in runtime/lib/*.dist-info. Additional license
+texts are under licenses. Qt and PySide6 are dynamically linked under
+LGPL-3.0. The version list in app/portable/constraints.txt also includes
+packaging 26.4 under the BSD or Apache-2.0 terms and shiboken6 under LGPL-3.0.
+Official runtime archive
+https://www.python.org/downloads/release/python-31317/
+python-3.13.17-embed-amd64.zip
+SHA-256 9e35319bffedab8b36ad44d8f377cb4f1733bcec257a0b6d04d94f01486ddb38

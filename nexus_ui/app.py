@@ -8,7 +8,7 @@ import threading
 import time
 import traceback
 
-from PySide6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, QRect, Qt, QTimer
+from PySide6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QGuiApplication, QIcon, QKeySequence, QPainter, QShortcut
 from PySide6.QtWidgets import (QAbstractSpinBox, QApplication, QLineEdit, QPlainTextEdit, QTextEdit, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QStackedWidget,
                                QVBoxLayout, QWidget)
@@ -41,6 +41,8 @@ def app_icon() -> QIcon:
 
 
 class MainWindow(QWidget, TaskHost):
+    paths_classified = Signal(object, object)
+
     def __init__(self):
         QWidget.__init__(self)
         TaskHost.__init__(self)
@@ -48,6 +50,7 @@ class MainWindow(QWidget, TaskHost):
         self.setWindowTitle(f"{core.APP_NAME} v{core.APP_VERSION}")
         self.setWindowIcon(app_icon())
         self.setAcceptDrops(True)
+        self.paths_classified.connect(self._routed)
         self.setMinimumSize(1000, 680)
         self.mica = theme_mod.mica_supported()
         if self.mica:
@@ -206,9 +209,9 @@ class MainWindow(QWidget, TaskHost):
             page = classes[name](self)
             self._sections[name] = page
             self.stack.addWidget(page)
-            saved = self._saved_files.pop(name, [])
-            if saved and hasattr(page, "add_paths"):
-                page.add_paths(saved)
+            saved = self._saved_files.pop(name, None)
+            if saved is not None:
+                page.restore_queue(saved)
         page = self._sections[name]
         self.current = page
         self.stack.setCurrentWidget(page)
@@ -250,13 +253,18 @@ class MainWindow(QWidget, TaskHost):
         if section is not None and hasattr(section, "_stop"):
             section._stop()
 
-    def rebuild(self):
+    def can_rebuild(self):
+        scan = self._sections.get("scan")
+        return self.busy_section() is None and (scan is None or scan.can_rebuild_scan())
+
+    def rebuild(self, *, prepared=False):
         """Language switch: rebuild every page, keeping the file lists."""
-        if self.busy_section() is not None:
+        if not prepared and not self.can_rebuild():
             return False
         name = self._current_name or "pdf"
         for key, section in list(self._sections.items()):
-            self._saved_files[key] = list(getattr(section, "files", []))
+            if hasattr(section, "save_queue"):
+                self._saved_files[key] = section.save_queue()
             try:
                 section.leave()
             except Exception as error:
@@ -316,27 +324,35 @@ class MainWindow(QWidget, TaskHost):
 
     def dispatch(self, paths):
         section = self.current
-        if section is None or not hasattr(section, "add_paths"):
-            # history, settings, support: the files go where they belong
-            best = classify_paths(paths)
-            if best:
-                self.show_section(best)
-                section = self.current
-        if section is not None and hasattr(section, "add_paths"):
-            try:
-                section.add_paths(paths)
-            except Exception as error:
-                core._log_exc("drop dispatch", error)
+        if not hasattr(section, "add_paths"):
+            self.route_paths(paths)
+        elif hasattr(section, "import_paths") and self._current_name != "scan":
+            section.import_paths(paths)
+        else:
+            section.add_paths(paths)
 
     def route_paths(self, paths):
-        """Open the section that suits most of the files, then add them."""
-        paths = [p for p in paths if os.path.exists(p)]
-        if not paths:
+        """Folder sampling for a forwarded launch must not block the event loop."""
+        if self._closing or not paths:
             return
-        best = classify_paths(paths)
-        if best and best != self._current_name:
-            self.show_section(best)
-        self.dispatch(paths)
+
+        def classify():
+            try:
+                self.paths_classified.emit(classify_paths(paths), paths)
+            finally:
+                with self._task_lock:
+                    self._tasks.discard(threading.current_thread())
+
+        thread = threading.Thread(target=classify, name="route-files", daemon=True)
+        with self._task_lock:
+            self._tasks.add(thread)
+        thread.start()
+
+    def _routed(self, best, paths):
+        if self._closing:
+            return
+        self.show_section(best or "pdf")
+        self.current.import_paths(paths)
 
     def _poll_ipc(self):
         messages = []
@@ -434,6 +450,9 @@ class MainWindow(QWidget, TaskHost):
         event.ignore()
         if self._closing:
             return
+        from nexus_ui.sections.scan import confirm_scan_close
+        if not confirm_scan_close(self):
+            return
         self._closing = True
         try:
             self.save_geometry()
@@ -447,11 +466,11 @@ class MainWindow(QWidget, TaskHost):
                 section.leave()
             except Exception as error:
                 core._log_exc("close section", error)
-        core.kill_active_processes()
+        self._terminator = core.kill_active_processes()
         QTimer.singleShot(40, self._finish_close)
 
     def _finish_close(self):
-        if self.tasks_alive():
+        if self.tasks_alive() or (self._terminator and self._terminator.is_alive()):
             QTimer.singleShot(50, self._finish_close)
             return
         try:

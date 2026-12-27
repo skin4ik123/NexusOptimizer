@@ -71,6 +71,22 @@ A Windows 11-style interface (Qt) that runs on Windows 10 as well; Russian and E
 </tr>
 </table>
 
+## Working with a queue
+
+Select rows and press **Ctrl+Enter** to compress that selection. With no selection,
+the main button processes every eligible row. Its count tells you what will run.
+After a stop, unfinished rows are selected for the next run. To compare a saved
+result with the actual original, select its row and choose **Compare with original**.
+
+Check the output line before starting. When saving next to the source, the original
+moves to the `original` subfolder or gets the `_original_` prefix. Set a separate
+output folder to leave original names and locations unchanged. The preview uses
+the first file and actual names may change if another program creates a file.
+
+Before closing a scan session, export the pages you want to keep and review the
+recovery list. A failed or partial export keeps the window open. Deliberately
+discarding the session deletes its temporary pages.
+
 ## Compression controls
 
 Photos offer Fast, Balanced and Maximum compression. JPEG resizing reduces
@@ -116,12 +132,15 @@ user by default and needs no administrator rights.
 Silent install:
 
 ```powershell
-NexusOptimizer-Setup-4.0.3.exe /S
-NexusOptimizer-Setup-4.0.3.exe /S /allusers /nodesktop
-NexusOptimizer-Setup-4.0.3.exe /S /dir="C:\Apps\Nexus Optimizer" /nomenu
+NexusOptimizer-Setup-4.1.0.exe /S
+NexusOptimizer-Setup-4.1.0.exe /S /allusers /nodesktop
+NexusOptimizer-Setup-4.1.0.exe /S /dir="C:\Apps\Nexus Optimizer" /nomenu
 ```
 
 ## Building from source
+
+For a portable x64 ZIP, see the [Linux cross-build notes](tools/portable/README.md).
+The steps below build the Windows installer.
 
 Requires Windows, Python 3.11+, the [.NET 10 SDK](https://dotnet.microsoft.com/download)
 (it also builds the .NET Framework 4.6.2 installer and scanner worker) and

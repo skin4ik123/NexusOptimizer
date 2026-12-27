@@ -122,10 +122,13 @@ def g4_stream(bw) -> Optional[tuple]:
 
 
 def encode(img, dpi: float, budget: int, bg_dpi: float = 100, bg_quality: int = 50,
-           fg_quality: int = 50, compare_jpeg: Optional[bytes] = None) -> Optional[dict]:
+           fg_quality: int = 50, compare_jpeg: Optional[bytes] = None,
+           max_bytes: Optional[float] = None) -> Optional[dict]:
     """Layers of a page scan `img` ("L" or "RGB") scanned at `dpi`, or None
     when the page is not a document on white paper or the layers would show it
-    worse than `compare_jpeg` (the JPEG this would replace)."""
+    worse than `compare_jpeg` (the JPEG this would replace). `max_bytes` is
+    an exclusive cutoff for the final size. Unlike the soft mask budget, it
+    must not change which mask resolution is tried or selected."""
     if img.mode not in ("L", "RGB") or dpi < MASK_DPIS[-1] * 0.98:
         return None
     gray = img.convert("L") if img.mode == "RGB" else img
@@ -168,6 +171,9 @@ def encode(img, dpi: float, budget: int, bg_dpi: float = 100, bg_quality: int = 
     weak = ImageChops.subtract(weak_at.resize((width, height), Image.Resampling.BILINEAR), gray)
     weak = weak.point(lambda d: 255 if d else 0)
     ink = ImageChops.darker(weak, _grow(strong, 2))
+    # Full-resolution masks take ~8 MiB each at 300 dpi. Drop references
+    # after the last use; never close images which may alias the input.
+    del weak
 
     # Paper layer at ~100 dpi: under the ink, the colour of the paper around it.
     bg_step = max(1, round(dpi / max(50.0, bg_dpi)))
@@ -175,6 +181,7 @@ def encode(img, dpi: float, budget: int, bg_dpi: float = 100, bg_quality: int = 
     keep = keep.point(lambda v: 255 if v > 230 else (0 if v < 60 else v))
     small = img.reduce(bg_step) if bg_step > 1 else img
     background = _fill_under_ink(small, keep, paper.resize(small.size, Image.Resampling.BILINEAR))
+    del small, keep
     colourful = False
     if background.mode == "RGB":
         r, g, b = background.split()
@@ -182,6 +189,8 @@ def encode(img, dpi: float, budget: int, bg_dpi: float = 100, bg_quality: int = 
                                      ImageChops.darker(ImageChops.darker(r, g), b))
         colourful = sum(spread.histogram()[30:]) > spread.size[0] * spread.size[1] * 0.002
     bg_data = _jpeg(background, bg_quality, full_colour=colourful)
+    if max_bytes is not None and len(bg_data) >= max_bytes:
+        return None
 
     # Black text and coloured ink (stamps, signatures, pen) get separate
     # masks: black stays black, and a stamp's blue never mixes with the text
@@ -195,6 +204,7 @@ def encode(img, dpi: float, budget: int, bg_dpi: float = 100, bg_quality: int = 
         # letters; stamp and pen strokes keep their colour
         tinted = chroma.filter(ImageFilter.BoxBlur(1)).point(lambda c: 255 if c > COLOUR_CHROMA else 0)
         colored = ImageChops.darker(ink, tinted)
+        del r, g, b, chroma, tinted
         if ImageStat.Stat(colored).mean[0] / 255 < 0.00002:
             colored = None
     black = ink if colored is None else ImageChops.subtract(ink, colored)
@@ -206,6 +216,7 @@ def encode(img, dpi: float, budget: int, bg_dpi: float = 100, bg_quality: int = 
     if share >= 0.0002:
         ink_level = int(ImageStat.Stat(Image.composite(gray, Image.new("L", gray.size, 0), cores)).mean[0] / share)
     ink_level = max(0, min(120, ink_level))
+    del ink, strong, cores, gray
 
     # Coloured ink: the mean colour of its pixels per ~1 mm block; empty
     # blocks take the page's mean ink colour, which keeps the tiny JPEG smooth.
@@ -213,7 +224,8 @@ def encode(img, dpi: float, budget: int, bg_dpi: float = 100, bg_quality: int = 
     if colored is not None:
         fg_step = max(1, round(dpi / FG_DPI))
         cshare = ImageStat.Stat(colored).mean[0] / 255
-        inked = Image.composite(img, Image.new("RGB", img.size, 0), colored)
+        inked = Image.new("RGB", img.size, 0)
+        inked.paste(img, None, colored)
         mean_ink = [m / cshare for m in ImageStat.Stat(inked).mean]
         cover = colored.reduce(fg_step)
         bands = [ImageMath.lambda_eval(
@@ -221,6 +233,7 @@ def encode(img, dpi: float, budget: int, bg_dpi: float = 100, bg_quality: int = 
             m=band, c=cover, i=mean).convert("L")
             for band, mean in zip(inked.reduce(fg_step).split(), mean_ink)]
         foreground = Image.merge("RGB", bands)
+        del inked
         fg_data = _jpeg(foreground, max(fg_quality, 70), full_colour=True)   # a few KB
 
     # Masks: the highest resolution within the budget.
@@ -248,10 +261,20 @@ def encode(img, dpi: float, budget: int, bg_dpi: float = 100, bg_quality: int = 
     if chosen is None:
         return None
     text, tint, total = chosen
+    del black, colored
+    if max_bytes is not None and total >= max_bytes:
+        return None
 
     # What a viewer shows, at reading size, against the scan.
     def cover_of(bw):
         return ImageChops.invert(bw.convert("L").resize(view.size, Image.Resampling.BOX))   # 255 = ink
+    if compare_jpeg is not None:
+        # Compare what will actually be embedded, including JPEG colour loss.
+        with Image.open(io.BytesIO(bg_data)) as decoded:
+            background = decoded.copy()
+        if tint is not None:
+            with Image.open(io.BytesIO(fg_data)) as decoded:
+                foreground = decoded.copy()
     shown = background.convert("L").resize(view.size, Image.Resampling.BILINEAR)
     if tint is not None:
         shown = Image.composite(foreground.convert("L").resize(view.size, Image.Resampling.BILINEAR), shown,
@@ -270,7 +293,9 @@ def encode(img, dpi: float, budget: int, bg_dpi: float = 100, bg_quality: int = 
         # ...and nowhere on the page, in colour: a passport photo or a coloured
         # field covers a few per cent of the page, so ruining it hardly moves
         # the page's mean, but its squares give it away
-        scan_rgb = img.convert("RGB").reduce(view_step) if view_step > 1 else img.convert("RGB")
+        scan_rgb = img if img.mode == "RGB" else img.convert("RGB")
+        if view_step > 1:
+            scan_rgb = scan_rgb.reduce(view_step)
         shown_rgb = background.convert("RGB").resize(view.size, Image.Resampling.BILINEAR)
         if tint is not None:
             shown_rgb = Image.composite(foreground.convert("RGB").resize(view.size, Image.Resampling.BILINEAR),

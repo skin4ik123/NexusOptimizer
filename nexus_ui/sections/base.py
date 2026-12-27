@@ -4,13 +4,13 @@ from __future__ import annotations
 import os
 import queue
 
-from PySide6.QtCore import QSize, Qt, QTimer, QUrl
+from PySide6.QtCore import QItemSelection, QItemSelectionModel, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QImage, QPixmap
 from PySide6.QtWidgets import (QComboBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QProgressBar, QSizePolicy,
                                QVBoxLayout, QWidget)
 
 import NexusPDFOptimizer as core
-from nexus_logic import SectionCore
+from nexus_logic import SectionCore, plan_output
 from nexus_ui import widgets as w
 from nexus_ui.theme import THEME
 
@@ -96,6 +96,9 @@ class FileSection(Page, SectionCore):
         Page.__init__(self, app, title)
         self.init_core(app)
         self._thumb_q = None
+        self._thumb_cache = {}
+        self._resume = set()
+        self._plan_serial = 0
         self._build_list_card()
         self.settings_card = w.Card(spacing=12)
         self.body.addWidget(self.settings_card)
@@ -104,6 +107,20 @@ class FileSection(Page, SectionCore):
         self.settings_card.layout().addWidget(self.more)
         self._build_action_bar()
         self.apply_settings()
+        self._plan_timer = QTimer(self)
+        self._plan_timer.setSingleShot(True)
+        self._plan_timer.setInterval(120)
+        self._plan_timer.timeout.connect(self._read_plan)
+        for edit in (self.rename_edit, self.outdir_edit):
+            edit.textChanged.connect(self._refresh_actions)
+        for name in ("fmt_combo", "codec_combo", "container_combo"):
+            if hasattr(self, name):
+                getattr(self, name).currentTextChanged.connect(self._refresh_actions)
+        self.move_toggle.toggled.connect(self._refresh_actions)
+        self.move_toggle.setToolTip(t("rename_original"))
+        if self.THUMBS:
+            self.list.model_.request_thumb = self._thumb_request
+        self._refresh_actions()
         self._poll = QTimer(self)
         self._poll.setInterval(60)
         self._poll.timeout.connect(self.drain_messages)
@@ -120,7 +137,7 @@ class FileSection(Page, SectionCore):
         self.count_label = w.label("0", "tertiary")
         head.addWidget(self.count_label)
         head.addStretch(1)
-        commands = w.CommandRow()
+        self.commands = commands = w.CommandRow()
         self.btn_add = commands.add(w.button(t("add_files"), "plus", subtle=True))
         self.btn_add.clicked.connect(self.add_dialog)
         self.btn_remove = commands.add(w.button(t("remove"), "minus", subtle=True))
@@ -157,12 +174,17 @@ class FileSection(Page, SectionCore):
     def _build_action_bar(self):
         bar = w.Card(spacing=8, margins=(16, 10, 16, 12))
         self.toasts.above = bar
+        self.plan = w.label("", "caption")
+        self.plan.setTextFormat(Qt.TextFormat.PlainText)
+        self.plan.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.plan.hide()
+        bar.layout().addWidget(self.plan)
         self.progress = QProgressBar()
         self.progress.setRange(0, 1000)
         self.progress.setValue(0)
         self.progress.setTextVisible(False)
         keep = self.progress.sizePolicy()
-        keep.setRetainSizeWhenHidden(True)
+        keep.setRetainSizeWhenHidden(False)
         self.progress.setSizePolicy(keep)
         self.progress.hide()
         bar.layout().addWidget(self.progress)
@@ -175,12 +197,135 @@ class FileSection(Page, SectionCore):
         self.btn_stop.clicked.connect(self._stop)
         self.btn_stop.hide()
         row.addWidget(self.btn_stop)
+        self.btn_all = w.button("", subtle=True)
+        self.btn_all.clicked.connect(self._start_all)
+        row.addWidget(self.btn_all)
         self.btn_start = w.button(t(self.START_LABEL), "check", accent=True, big=True)
-        self.btn_start.setMinimumWidth(260)
+        self.btn_start.setToolTip("Ctrl+Enter")
         self.btn_start.clicked.connect(self.start)
         row.addWidget(self.btn_start)
         bar.layout().addLayout(row)
         self.body.addWidget(bar)
+
+    def _start_all(self):
+        self._force_all = True
+        try:
+            self.start()
+        finally:
+            self._force_all = False
+
+    def _preview_path(self):
+        return next((p for p in self.files if not self._selected or p in self._selected), None)
+
+    def _refresh_actions(self, *_):
+        if not hasattr(self, "_plan_timer"):
+            return
+        self._plan_serial += 1
+        self._plan_timer.stop()
+        self.plan.hide()
+        self.move_toggle.setEnabled(not self._outdir() and not self.is_running)
+        if self.is_running:
+            self.btn_all.hide()
+            return
+        all_pending = self.pending_paths(True)
+        chosen = self.pending_paths() if self._selected else all_pending
+        if not chosen:
+            text = t("not_eligible" if self._selected and all_pending else "no_pending")
+            if not self.files:
+                text = t(self.START_LABEL)
+        else:
+            key = "start_selected" if self._selected else "start_all"
+            if self._resume and self._resume == self._selected:
+                key = "resume_count"
+            text = t(key).format(n=len(chosen))
+        self.btn_start.setText(text)
+        self.btn_start.setEnabled(bool(chosen))
+        self.btn_all.setText(t("start_all").format(n=len(all_pending)))
+        self.btn_all.setVisible(len(chosen) < len(all_pending))
+        w.fit_button(self.btn_all)
+        w.fit_button(self.btn_start)
+        if self.PREVIEW:
+            path = self._preview_path()
+            label = "compare_actual" if path in self._originals else "preview_action"
+            self.commands.set_text(self.btn_preview, t(label))
+            self.btn_preview.setEnabled(bool(path))
+        if chosen:
+            self._plan_path = chosen[0]
+            self._plan_timer.start()
+
+    def _read_plan(self):
+        # Filename collisions can involve slow network storage. Discard late
+        # answers after a new selection or a change to the output options.
+        path = self._plan_path
+        serial = self._plan_serial
+        ext, folder = self.output_extension(path), self._outdir()
+        template, move = self.opt_template(), self.opt_move()
+        messages = self.msg_queue
+
+        def work():
+            output, same = plan_output(path, ext, folder, template)
+            output = path if same else output
+            original = path if folder else core.original_destination(path, move)
+            if original == path and same:
+                output = core.unique_out_path(os.path.splitext(path)[0] + "_nexus" + ext)
+            messages.put(("plan", serial, path, output, original, bool(folder)))
+        self._start_task(work, name="output-plan")
+
+    def ui_other_files(self, groups, added, skipped):
+        summary = t("import_report").format(n=added, skipped=skipped)
+        labels = {"pdf": t("pdf"), "img": t("photo"), "vid": t("video")}
+        details = " · ".join(f"{labels[key]} {len(entries)}" for key, entries in groups.items())
+
+        def distribute():
+            if self.app.busy_section() is not None:
+                self.show_toast(t("other_task_running"), "warn")
+                return
+            for name, entries in groups.items():
+                self.app.show_section(name, animate=False)
+                page = self.app.current
+                page._append_entries(entries)
+            self.app.show_section(max(groups, key=lambda key: len(groups[key])), animate=False)
+
+        self.show_toast(summary + "   ·   " + details, "warn", (t("distribute"), distribute), 10000)
+
+    def ui_section_message(self, item):
+        if item[0] != "plan" or item[1] != self._plan_serial:
+            return
+        _, _, path, output, original, external = item
+        def describe(full):
+            target = output if full or external else os.path.basename(output)
+            if original == path:
+                action = t("kept_in_place")
+            else:
+                name = original if full else os.path.relpath(original, os.path.dirname(path) or ".")
+                action = t("original_action").format(name=name)
+            return t("plan_note").format(output=target, original=action)
+        self.plan.setToolTip(describe(True))
+        self.plan.setText(self.plan.fontMetrics().elidedText(describe(False), Qt.TextElideMode.ElideMiddle,
+                                                           max(300, self.width() - 105)))
+        self.plan.show()
+
+    def save_queue(self):
+        """Keep raw queue state across translation changes, never widget objects."""
+        keys = ("files", "_sizes", "_states", "_added_seq", "_seq_counter", "_details", "_originals", "_resume")
+        data = {key: getattr(self, key) for key in keys}
+        data["_selected"] = self._selected.copy()
+        data["encoders"] = {p: row["encoder"] for p, row in self.list.model_.info.items() if "encoder" in row}
+        return data
+
+    def restore_queue(self, state):
+        encoders = state.pop("encoders")
+        for key, value in state.items():
+            setattr(self, key, value)
+        self._reindex()
+        self.ui_files_added(self.files)
+        for path, value in self._states.items():
+            if value != "new":
+                self.ui_row_state(path, value, self._details.get(path))
+            if path in encoders:
+                self.list.model_.info[path]["encoder"] = encoders[path]
+        self._select_paths(self._selected)
+        self.ui_count_changed()
 
     # helpers to build settings rows
     def row(self, *items, stretch=True) -> QHBoxLayout:
@@ -297,6 +442,7 @@ class FileSection(Page, SectionCore):
             settings[self.SORT_KEY] = self.sort_mode()
             core.save_settings(settings)
         self.apply_sort(self.sort_mode())
+        self._refresh_actions()
 
     def select_all_hotkey(self):
         focus = self.window().focusWidget()
@@ -307,17 +453,23 @@ class FileSection(Page, SectionCore):
 
     def _sync_selection(self, *_):
         self._selected = set(self.list.selected_paths())
+        self._refresh_actions()
 
     def preview(self):
         if not self._can_begin():
             return
-        path = next((p for p in self.files if p in self._selected and os.path.isfile(p)), None)
-        path = path or next((p for p in self.files if os.path.isfile(p)), None)
-        if not path:
-            self.show_toast(t("no_files"), "warn")
+        path = self._preview_path()
+        if not path or not os.path.isfile(path):
+            self.show_toast(t("no_result" if path else "no_files"), "warn")
             return
         from nexus_ui.dialogs import ComparisonDialog
         kind, payload = self.preview_payload(path)
+        if path in self._originals:
+            original = self._originals[path]
+            if not os.path.isfile(original) or core.paths_alias(original, path):
+                self.show_toast(t("original_missing"), "warn")
+                return
+            payload["original"] = original
         ComparisonDialog(self, kind, payload).show()
 
     def preview_payload(self, path):
@@ -335,31 +487,72 @@ class FileSection(Page, SectionCore):
         for path in paths:
             self.list.model_.info[path] = {"state": "new", "size_text": core.human_size(self._sizes.get(path, 0))}
         self.list.model_.append(paths)
-        if self.THUMBS:
-            for path in paths:
-                if os.path.splitext(path)[1].lower() in core.IMAGE_EXTS:
-                    self._thumb_request(path)
 
     def ui_files_removed(self, paths):
+        for path in paths:
+            self._thumb_cache.pop(path, None)
+            self._resume.discard(path)
         self.list.model_.remove(paths)
 
-    def ui_order_changed(self):
-        selected = set(self._selected)
-        self.list.model_.set_paths(self.files)
+    def _select_paths(self, paths):
         model = self.list.model_
-        sel = self.list.selectionModel()
-        for path in selected:
-            if path in model.paths:
-                sel.select(model.index(model.paths.index(path)), sel.SelectionFlag.Select)
+        rows = sorted(model.rows[p] for p in paths if p in model.rows)
+        selection = QItemSelection()
+        if rows:
+            first = last = rows[0]
+            for i in rows[1:]:
+                if i != last + 1:
+                    selection.select(model.index(first), model.index(last))
+                    first = i
+                last = i
+            selection.select(model.index(first), model.index(last))
+        self.list.selectionModel().select(selection, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+
+    def ui_order_changed(self):
+        selected = self._selected.copy()
+        self.list.model_.set_paths(self.files)
+        self._select_paths(selected)
+
+    def set_queued(self, paths):
+        changed = []
+        for path in paths:
+            if path in self._states and self._states[path] not in ("done", "warn"):
+                self._states[path] = "queued"
+                self._details.pop(path, None)
+                changed.append(path)
+        self.list.model_.update_many(changed, state="queued", chip=t("queued"), chip_kind="muted", progress=None)
+
+    def _finish_interrupted(self):
+        remaining = set()
+        queued = []
+        active = 0
+        for path in self._batch_paths:
+            state = self._states.get(path)
+            if state in ("run", "prog"):
+                self.set_state(path, "interrupted")
+                active += 1
+                remaining.add(path)
+            elif state in ("new", "queued", "interrupted"):
+                queued.append(path)
+                remaining.add(path)
+                self._states[path] = "new"
+        self.list.model_.update_many(queued, state="new", chip="", progress=None)
+        self._resume = remaining
+        # An empty selection means "all". A failed preflight or late stop
+        # must not silently expand the scope of the next Ctrl+Enter.
+        if remaining:
+            self._select_paths(remaining)
+        self.ui_summary(t("stopped_summary").format(
+            completed=len(self._batch_paths) - len(remaining), active=active, pending=len(queued)))
 
     def ui_count_changed(self):
         self.count_label.setText(str(len(self.files)))
         if not self.is_running:
             self.summary_label.setText(self.summary_idle_text())
+            self._refresh_actions()
 
     def ui_row_state(self, path, state, data=None):
         model = self.list.model_
-        orig_size = self._sizes.get(path, 0)
         if state == "queued":
             model.update_info(path, state=state, chip=t("queued"), chip_kind="muted", progress=None)
         elif state == "run":
@@ -378,15 +571,21 @@ class FileSection(Page, SectionCore):
             model.update_info(path, state=state, progress=None,
                               chip=t("already_optimized") if state == "unchanged" else t("target_unreachable"),
                               chip_kind="muted" if state == "unchanged" else "warn")
+        elif state == "interrupted":
+            model.update_info(path, state=state, progress=None, chip=t("interrupted_item"), chip_kind="warn")
         elif state == "fail":
             msg = core.tr_msg(str(data or ""))
             if len(msg) > 26:
                 msg = msg[:25] + "…"
             model.update_info(path, state=state, progress=None, chip=f"✗ {msg}", chip_kind="err")
-        del orig_size
 
     def ui_row_retarget(self, old, new):
+        self._thumb_cache.pop(old, None)
         self.list.model_.rename(old, new)
+        if self.THUMBS:
+            info = self.list.model_.info[new]
+            info.pop("thumb", None)
+            info.pop("requested", None)
 
     def ui_progress(self, value, text=None):
         self.progress.setRange(0, 1000)
@@ -414,8 +613,18 @@ class FileSection(Page, SectionCore):
     def ui_running(self, on):
         if on:
             self.progress.show()
-        self.btn_start.setEnabled(not on)
+        if on:
+            self._resume.clear()
+        else:
+            self.list._anim.stop()
+            self.progress.hide()
+        for name in ("btn_add", "btn_clear", "btn_remove", "btn_extra", "btn_preview", "btn_start"):
+            if hasattr(self, name):
+                getattr(self, name).setEnabled(not on)
+        self.settings_card.setEnabled(not on)
+        self.btn_start.setVisible(not on)
         self.btn_stop.setVisible(on)
+        self._refresh_actions()
         self.app.update_nav_badges()
 
     def ui_summary(self, text):
@@ -425,30 +634,46 @@ class FileSection(Page, SectionCore):
         kind, ident = key
         if kind != "row":
             return
-        self.list.model_.update_info(ident, thumb=pil_to_pixmap(pil))
+        path, token = ident
+        info = self.list.model_.info.get(path)
+        if not info or info.get("requested") is not token:
+            return
+        self.list.model_.update_info(path, thumb=pil_to_pixmap(pil))
+        self._thumb_cache[path] = None
+        if len(self._thumb_cache) > 256:
+            expired = next(iter(self._thumb_cache))
+            self._thumb_cache.pop(expired)
+            old = self.list.model_.info.get(expired, {})
+            old.pop("thumb", None)
+            old.pop("requested", None)
 
     # thumbnails for the photo list
     def _thumb_request(self, path):
         if self._thumb_q is None:
             self._thumb_q = queue.Queue()
             self._start_task(self._thumb_worker, name="thumbnails")
-        self._thumb_q.put(path)
+        token = object()
+        self.list.model_.info[path]["requested"] = token
+        self._thumb_q.put((path, token))
 
     def _thumb_worker(self):
         from PIL import Image, ImageOps
         while True:
-            path = self._thumb_q.get()
-            if path is None or core.app_closing.is_set():
+            item = self._thumb_q.get()
+            if item is None or core.app_closing.is_set():
                 return
+            path, token = item
             try:
                 image = core.ScanSessionStore.open_image(path, (224, 168))
                 pil = ImageOps.fit(image.convert("RGB"), (112, 84), Image.Resampling.LANCZOS)
-                self.msg_queue.put(("thumb", ("row", path), pil, (56, 42)))
+                self.msg_queue.put(("thumb", ("row", (path, token)), pil, (56, 42)))
             except Exception as error:
                 core._log_exc("thumb worker", error)
 
     def leave(self):
         self._poll.stop()
+        self._plan_timer.stop()
+        self.list.model_.request_thumb = None
         if self._thumb_q is not None:
             self._thumb_q.put(None)
         SectionCore.leave(self)

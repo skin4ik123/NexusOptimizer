@@ -48,6 +48,17 @@ class ScanStore:
         return Path(path).name if cls.owns(path) else os.path.abspath(path)
 
     @classmethod
+    def _keys(cls, paths):
+        # Session ownership depends on the parent. Resolving a directory on
+        # Windows (especially a network share) for every page is expensive.
+        owned = {}
+        for path in paths:
+            parent = os.path.dirname(path)
+            if parent not in owned:
+                owned[parent] = cls.owns(path)
+            yield os.path.basename(path) if owned[parent] else os.path.abspath(path)
+
+    @classmethod
     def _path(cls, key):
         return str(Path(cls.DIR) / key) if not os.path.isabs(key) else key
 
@@ -96,12 +107,41 @@ class ScanStore:
             return [cls._path(key) for key in keys if os.path.isfile(cls._path(key))]
 
     @classmethod
-    def save(cls, pages):
+    def save(cls, pages, *, exported=False, originals=None):
         with cls._lock:
             data = cls._read()
-            data["pages"] = [cls._key(path) for path in pages]
-            data["pending"] = [key for key in data["pending"] if key not in data["pages"]]
+            data["pages"] = list(cls._keys(pages))
+            current = set(data["pages"])
+            data["pending"] = [key for key in data["pending"] if key not in current]
+            # A failed record_result may have left the received raster known
+            # only to the window. Commit its association with the page list.
+            if originals:
+                for path, raw in originals.items():
+                    key = cls._key(path)
+                    if key in current:
+                        data["originals"][key] = cls._key(raw)
+            if exported:
+                # Keep relative session keys so renaming an abandoned session
+                # on restart does not change its exported state.
+                data["exported"] = cls._signature(data, data["pages"])
             cls._write(data)
+
+    @staticmethod
+    def _signature(data, keys):
+        return [[key, data["rotations"].get(key, 0)] for key in keys]
+
+    @classmethod
+    def unsaved_count(cls, pages=None):
+        """Number of pages in a document with an unexported order or content."""
+        with cls._lock:
+            data = cls._read()
+            active = data["pages"] if pages is None else list(cls._keys(pages))
+            keys = list(dict.fromkeys(active + data["pending"]))
+            if not keys or cls._signature(data, keys) == data.get("exported"):
+                return 0
+            if pages is None:
+                return sum(os.path.isfile(cls._path(key)) for key in keys)
+            return len(keys)
 
     @classmethod
     def record_result(cls, result):
@@ -128,15 +168,30 @@ class ScanStore:
                     if isinstance(item, dict) and "path" in item and os.path.isfile(cls._path(item["path"]))]
 
     @classmethod
-    def recover_page(cls, path, reason="removed"):
+    def interrupted(cls):
         with cls._lock:
+            return any(isinstance(item, dict) and item.get("reason") in ("error", "interrupted", "blank")
+                       and item.get("path") and os.path.isfile(cls._path(item["path"]))
+                       for item in cls._read()["recovery"])
+
+    @classmethod
+    def recover_page(cls, path, reason="removed"):
+        cls.recover_many([path], reason)
+
+    @classmethod
+    def recover_many(cls, paths, reason="removed"):
+        """Move pages into recovery in one atomic transaction, in display order."""
+        with cls._lock:
+            keys = dict.fromkeys(cls._keys(paths))
+            if not keys:
+                return
             data = cls._read()
-            key = cls._key(path)
-            if not any(item["path"] == key for item in data["recovery"]):
-                data["recovery"].append({"path": key, "reason": reason})
-            data["pending"] = [item for item in data["pending"] if item != key]
-            data["pages"] = [item for item in data["pages"] if item != key]
+            existing = {item.get("path") for item in data["recovery"] if isinstance(item, dict)}
+            data["recovery"].extend({"path": key, "reason": reason} for key in keys if key not in existing)
+            data["pending"] = [item for item in data["pending"] if item not in keys]
+            data["pages"] = [item for item in data["pages"] if item not in keys]
             cls._write(data)
+            return len(data["recovery"])
 
     @classmethod
     def restore(cls, paths):
@@ -150,9 +205,9 @@ class ScanStore:
                 continue
         with cls._lock:
             data = cls._read()
-            keys = {cls._key(path) for path in restored}
+            keys = dict.fromkeys(cls._keys(restored))
             data["recovery"] = [item for item in data["recovery"] if item["path"] not in keys]
-            data["pending"] = list(dict.fromkeys(data["pending"] + [cls._key(path) for path in restored]))
+            data["pending"] = list(dict.fromkeys(data["pending"] + list(keys)))
             cls._write(data)
         return restored
 
@@ -182,7 +237,7 @@ class ScanStore:
     def sweep(cls, keep):
         with cls._lock:
             data = cls._read()
-            kept = {cls._key(path) for path in keep} | set(data["pending"])
+            kept = set(cls._keys(keep)) | set(data["pending"])
             kept |= {item["path"] for item in data["recovery"] if isinstance(item, dict) and "path" in item}
             originals = {raw for key, raw in data["originals"].items() if key in kept}
             data["originals"] = {key: raw for key, raw in data["originals"].items() if key in kept}

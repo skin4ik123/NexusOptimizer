@@ -17,10 +17,11 @@ from datetime import datetime
 from pathlib import Path
 
 from PIL import Image, ImageOps
-from PySide6.QtCore import QAbstractListModel, QByteArray, QMimeData, QModelIndex, QPoint, QRect, QRectF, QSize, Qt, QTimer, QUrl
+from PySide6.QtCore import (QAbstractListModel, QByteArray, QItemSelection, QMimeData, QModelIndex,
+                            QPoint, QRect, QRectF, QSize, Qt, QTimer, QUrl)
 from PySide6.QtGui import QDrag, QFont, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
-                               QListView, QListWidget, QPlainTextEdit, QProgressBar, QScrollArea, QSizePolicy, QStyle,
+                               QListView, QListWidget, QMessageBox, QPlainTextEdit, QProgressBar, QScrollArea, QSizePolicy, QStyle,
                                QStyledItemDelegate, QVBoxLayout, QWidget)
 
 import NexusPDFOptimizer as core
@@ -37,11 +38,76 @@ CARD_W, CARD_H = 112, 168
 THUMB_W, THUMB_H = 92, 118
 
 
+def _tr(ru, en):
+    return en if core.LANG == "en" else ru
+
+
+def _needs_review(section):
+    return bool(section and section._transient_recovery) or core.ScanSessionStore.interrupted()
+
+
+def _close_choice(window, count):
+    box = QMessageBox(window)
+    box.setWindowTitle(t("scanner"))
+    box.setIcon(QMessageBox.Icon.Warning)
+    if count:
+        box.setText(_tr(f"Есть несохранённый документ. Страниц — {count}.",
+                        f"Your scan has unsaved changes ({count} pages)."))
+        action = (_tr("Сохранить PDF и проверить пропуски", "Export PDF and review skipped scans")
+                  if _needs_review(window._sections.get("scan"))
+                  else _tr("Экспортировать в PDF и выйти", "Export PDF and exit"))
+    else:
+        box.setText(_tr("Проверьте пропущенные или незавершённые сканы перед выходом.",
+                        "Review skipped or interrupted scans before closing."))
+        action = _tr("Открыть восстановление", "Review scans")
+    box.setInformativeText(_tr("При выходе временные сканы будут удалены. Исходные файлы останутся на месте.",
+                               "Closing removes temporary scans. Imported originals are kept."))
+    export = box.addButton(action, QMessageBox.ButtonRole.AcceptRole)
+    back = box.addButton(_tr("Вернуться", "Go back"), QMessageBox.ButtonRole.RejectRole)
+    discard = box.addButton(_tr("Удалить временные и выйти", "Discard scans and exit"),
+                            QMessageBox.ButtonRole.DestructiveRole)
+    box.setDefaultButton(back)
+    box.setEscapeButton(back)
+    box.exec()
+    return "discard" if box.clickedButton() is discard else "export" if box.clickedButton() is export else "back"
+
+
+def confirm_scan_close(window):
+    """Called before the window cancels tasks or deletes session files."""
+    if getattr(window, "_confirming_scan_close", False):
+        return False
+    section = window._sections.get("scan")
+    if section and (section.is_running or section._edit_busy or section._recovery_busy):
+        # A scanner may have delivered another raster that the UI has not
+        # acknowledged yet. Do not set app_closing while it is in flight.
+        window.show_section("scan", animate=False)
+        section.show_toast(t("other_task_running"), "warn")
+        return False
+    count = core.ScanSessionStore.unsaved_count(section.pages if section else None)
+    if not count and not _needs_review(section):
+        return True
+    window._confirming_scan_close = True
+    try:
+        answer = _close_choice(window, count)
+    finally:
+        window._confirming_scan_close = False
+    if answer == "discard":
+        return True
+    window.show_section("scan", animate=False)
+    if answer == "export":
+        if count:
+            window.current.save_one_pdf(close_after=True)
+        else:
+            window.current.show_recovery()
+    return False
+
+
 class PageModel(QAbstractListModel):
     def __init__(self, section):
         super().__init__()
         self.section = section
         self.thumbs: dict = {}
+        self.rows = {}
 
     @property
     def pages(self):
@@ -68,6 +134,7 @@ class PageModel(QAbstractListModel):
 
     def reset(self):
         self.beginResetModel()
+        self.rows = {path: row for row, path in enumerate(self.pages)}
         self.endResetModel()
 
     def appended(self, count):
@@ -75,11 +142,13 @@ class PageModel(QAbstractListModel):
             return
         end = len(self.pages) - 1
         self.beginInsertRows(QModelIndex(), end - count + 1, end)
+        for row in range(end - count + 1, end + 1):
+            self.rows[self.pages[row]] = row
         self.endInsertRows()
 
     def changed_path(self, path):
-        if path in self.pages:
-            row = self.pages.index(path)
+        row = self.rows.get(path)
+        if row is not None:
             self.dataChanged.emit(self.index(row), self.index(row))
 
 
@@ -320,8 +389,11 @@ class ScanSection(Page, SectionCore):
         self._job_info: dict = {}
         self._pages_q: queue.Queue = queue.Queue()
         self._thumb_q = None
+        self._thumb_tickets = {}
         self._listing = False
         self._transient_recovery = []
+        self._pending_originals = {}
+        self._journal_pending = False
         self._active_device_key = None
         self._recovery_window = None
         self._last_drop_internal = False
@@ -704,8 +776,39 @@ class ScanSection(Page, SectionCore):
         except OSError as error:
             self.show_toast(str(error), "err")
 
-    def update_recovery(self):
-        count = len(core.ScanSessionStore.recovery()) + len(self._transient_recovery)
+    def _save_pages(self, *, exported=False):
+        try:
+            core.ScanSessionStore.save(self.pages, exported=exported, originals=self._pending_originals)
+        except OSError as error:
+            self._journal_pending = True
+            core._log_exc("scan page acknowledgement", error)
+            self.show_toast(str(error), "err")
+            return False
+        self._journal_pending = False
+        self._pending_originals.clear()
+        return True
+
+    def can_rebuild_scan(self):
+        """Changing language destroys this object and reloads the disk session."""
+        current = self.app.current or self
+        if self.is_running or self._edit_busy or self._recovery_busy:
+            current.toast(t("other_task_running"), "warn")
+            return False
+        if self._transient_recovery:
+            current.toast(_tr("Перед сменой языка восстановите пропущенные сканы на вкладке «Сканер».",
+                              "Restore skipped scans on the Scanner page before changing language."), "warn")
+            return False
+        if self._journal_pending or core.ScanSessionStore.load() != self.pages:
+            if not self._save_pages() or core.ScanSessionStore.load() != self.pages:
+                current.toast(_tr("Не удалось сохранить сеанс сканера. Проверьте место на диске и доступ к файлам.",
+                                  "Could not save the scan session. Check free disk space and file access."), "err")
+                return False
+        return True
+
+    def update_recovery(self, count=None):
+        if count is None:
+            count = len(core.ScanSessionStore.recovery())
+        count += len(self._transient_recovery)
         text = t("recovery_count").format(n=count) if count else t("recovery_pages")
         self.recovery_row.set_text(self.recovery_button, text)
 
@@ -720,7 +823,13 @@ class ScanSection(Page, SectionCore):
         except RuntimeError:
             pass
         self._recovery_window = RecoveryDialog(self)
+        self._recovery_window.finished.connect(self._forget_recovery_thumbs)
         self._recovery_window.show()
+
+    def _forget_recovery_thumbs(self, *_):
+        for key in list(self._thumb_tickets):
+            if key[0] == "recovery":
+                self._thumb_tickets.pop(key, None)
 
     # ------------------------------------------------------------------ scanning
     @staticmethod
@@ -843,13 +952,21 @@ class ScanSection(Page, SectionCore):
                 core.ScanSessionStore.record_result(result)
             except OSError as error:
                 core._log_exc("scan recovery record", error)
-                if result.get("recovery_path"):
-                    self._transient_recovery.append({"path": result["recovery_path"], "reason": "error"})
+                result = {**result, "record_failed": True}
             self.msg_queue.put(("scan_page_ready", result))
 
     def _add_scanned_page(self, res: dict):
         info = self._job_info
-        self.update_recovery()
+        if res.get("record_failed"):
+            if res.get("recovery_path"):
+                self._transient_recovery.append({"path": res["recovery_path"],
+                                                 "reason": "blank" if res.get("blank") else "error"})
+                self.show_toast(_tr("Пропущенный скан доступен только в текущем сеансе. Откройте восстановление.",
+                                    "A skipped scan is available only in this session. Open recovery."), "warn")
+            elif res.get("path") and res.get("raw"):
+                self._pending_originals[res["path"]] = res["raw"]
+        if not res.get("path"):
+            self.update_recovery()
         if res.get("blank"):
             info["blank"] = info.get("blank", 0) + 1
             self._log("◌ " + t("scan_blank_skipped"))
@@ -863,7 +980,7 @@ class ScanSection(Page, SectionCore):
             info["straight"] = info.get("straight", 0) + 1
         info["added"] = info.get("added", 0) + 1
         self.pages.append(path)
-        core.ScanSessionStore.save(self.pages)
+        self._save_pages()
         self.grid.model().appended(1)
         self.request_thumb(path, (THUMB_W, THUMB_H), ("page", path))
         self.pages_changed()
@@ -929,55 +1046,144 @@ class ScanSection(Page, SectionCore):
         return text
 
     # ------------------------------------------------------------------ pages
-    def _ingest_file(self, path: str) -> list:
-        """Add a picture; a multi-page TIFF becomes several pages."""
-        added = []
-        path = str(path)
-        if not os.path.isfile(path):
-            return added
-        if Path(path).suffix.lower() in (".tif", ".tiff"):
+    @staticmethod
+    def _import_sources(paths):
+        """Directory enumeration and potentially slow stat calls run off the GUI thread."""
+        for path in paths:
+            if core.stop_flag.is_set():
+                return
             try:
-                with Image.open(path) as im:
-                    n = getattr(im, "n_frames", 1)
-                    if n > 1:
-                        for i in range(n):
-                            try:
-                                im.seek(i)
-                                dpi = (im.info.get("dpi") or (0, 0))[0]
-                                frame = im.convert("1") if im.mode == "1" else \
-                                    im.convert("L" if im.mode in ("L", "I;16") else "RGB")
-                                out = core.save_page_image(frame, str(core.ScanSessionStore.DIR /
-                                                                      f"page_{time.time_ns()}"), dpi)
-                                self.pages.append(out)
-                                added.append(out)
-                            except Exception as error:
-                                core._log_exc("tiff frame", error)
-                        return added
-            except Exception as error:
-                core._log_exc("tiff ingest", error)
-        key = os.path.normcase(os.path.abspath(path))
-        if any(os.path.normcase(os.path.abspath(p)) == key for p in self.pages):
-            self._log("○ " + t("page_already_added").format(name=os.path.basename(path)))
-            return added
-        self.pages.append(path)
-        added.append(path)
-        return added
+                if os.path.isdir(path):
+                    with os.scandir(path) as entries:
+                        for entry in entries:
+                            if core.stop_flag.is_set():
+                                return
+                            if (not entry.name.startswith("_original_")
+                                    and os.path.splitext(entry.name)[1].lower() in core.IMAGE_EXTS
+                                    and entry.is_file()):
+                                yield entry.path
+                elif os.path.splitext(path)[1].lower() in core.IMAGE_EXTS and os.path.isfile(path):
+                    yield path
+                else:
+                    yield None
+            except OSError as exc:
+                core._log_exc("scan import directory", exc)
+                yield None
+
+    @staticmethod
+    def _import_frames(path):
+        if os.path.splitext(path)[1].lower() not in (".tif", ".tiff"):
+            yield path
+            return
+        with Image.open(path) as im:
+            if not getattr(im, "is_animated", False):
+                yield path
+                return
+            # n_frames can walk every directory in the TIFF, including those
+            # we never need if the user presses Esc. Seek one frame at a time.
+            index = 0
+            while not core.stop_flag.is_set():
+                try:
+                    im.seek(index)
+                except EOFError:
+                    break
+                dpi = (im.info.get("dpi") or (0, 0))[0]
+                mode = "1" if im.mode == "1" else "L" if im.mode in ("L", "I;16") else "RGB"
+                with im.convert(mode) as frame:
+                    base = core.ScanSessionStore.DIR / f"page_{time.time_ns()}"
+                    out = core.save_page_image(frame, str(base), dpi)
+                yield out
+                index += 1
+
+    def _import_worker(self, paths, pages, known):
+        batch = []
+        skipped = 0
+        error = ""
+        last_update = time.monotonic()
+
+        def publish():
+            nonlocal last_update
+            if not batch:
+                return
+            # Editing is disabled during import. Commit before signalling the
+            # UI, so a crash after this point restores exactly this batch.
+            pages.extend(batch)
+            core.ScanSessionStore.save(pages)
+            self.msg_queue.put(("scan_imported", list(batch)))
+            batch.clear()
+            last_update = time.monotonic()
+
+        try:
+            for path in self._import_sources(paths):
+                if path is None:
+                    skipped += 1
+                    continue
+                key = os.path.normcase(os.path.abspath(path))
+                if key in known:
+                    continue
+                known.add(key)
+                frames = self._import_frames(path)
+                while not core.stop_flag.is_set():
+                    try:
+                        page = next(frames)
+                    except (StopIteration, core.ProcessingCancelled):
+                        break
+                    except (ValueError, OSError, Image.DecompressionBombError) as exc:
+                        core._log_exc("scan import", exc)
+                        skipped += 1
+                        break
+                    batch.append(page)
+                    if len(batch) >= 128 or time.monotonic() - last_update >= 0.2:
+                        publish()
+            publish()
+        except Exception as exc:
+            core._log_exc("scan import", exc)
+            error = str(exc)[:160] or t("error")
+        finally:
+            self.msg_queue.put(("scan_import_end", skipped, error, core.stop_flag.is_set()))
+
+    def _append_imported(self, added):
+        self.pages.extend(added)
+        self.grid.model().appended(len(added))
+        for path in added:
+            self.request_thumb(path, (THUMB_W, THUMB_H), ("page", path))
+        self.pages_changed()
+        self.grid.scrollToBottom()
+        self._log(f"+ {len(added)}")
 
     def add_paths(self, paths):
-        """Dropped or forwarded pictures become pages at the end."""
+        """Small drops of ordinary images stay synchronous and in drop order."""
+        if (not paths or self.is_running or self._edit_busy or self._recovery_busy
+                or getattr(self.app, "_confirming_scan_close", False)):
+            if paths:
+                self.show_toast(t("other_task_running"), "warn")
+            return []
+        paths = [os.path.normpath(str(path)) for path in paths]
+        known = {os.path.normcase(os.path.abspath(p)) for p in self.pages}
+        fast_exts = core.IMAGE_EXTS - {".tif", ".tiff"}
+        if len(paths) > 64 or any(os.path.splitext(p)[1].lower() not in fast_exts for p in paths):
+            if self._can_begin():
+                self.is_running = True
+                self.ui_running(True)
+                self.ui_busy(True)
+                self.set_status(_tr("Импорт страниц…", "Importing pages…"))
+                self._start_task(self._import_worker, args=(paths, list(self.pages), known), name="scan-import")
+            return []
         added = []
-        core.ScanSessionStore.DIR.mkdir(parents=True, exist_ok=True)
-        for p in paths:
-            for found in core.collect_files(p, core.IMAGE_EXTS, False):
-                added += self._ingest_file(found)
+        for path in paths:
+            key = os.path.normcase(os.path.abspath(path))
+            if key in known:
+                self._log("○ " + t("page_already_added").format(name=os.path.basename(path)))
+            elif os.path.isfile(path):
+                known.add(key)
+                added.append(path)
         if added:
-            core.ScanSessionStore.save(self.pages)
-            self.grid.model().appended(len(added))
-            for path in added:
-                self.request_thumb(path, (THUMB_W, THUMB_H), ("page", path))
-            self.pages_changed()
-            self.grid.scrollToBottom()
-            self._log(f"+ {len(added)}")
+            try:
+                core.ScanSessionStore.save(self.pages + added)
+            except OSError as error:
+                self.show_toast(str(error), "err")
+                return []
+            self._append_imported(added)
         return added
 
     def selected_pages(self):
@@ -1005,10 +1211,17 @@ class ScanSection(Page, SectionCore):
     def select_pages(self, paths):
         model = self.grid.model()
         sel = self.grid.selectionModel()
-        sel.clearSelection()
-        for path in paths:
-            if path in self.pages:
-                sel.select(model.index(self.pages.index(path)), sel.SelectionFlag.Select)
+        selection = QItemSelection()
+        start = last = None
+        for row in sorted({model.rows[path] for path in paths if path in model.rows}):
+            if last is None or row != last + 1:
+                if start is not None:
+                    selection.select(model.index(start), model.index(last))
+                start = row
+            last = row
+        if start is not None:
+            selection.select(model.index(start), model.index(last))
+        sel.select(selection, sel.SelectionFlag.ClearAndSelect)
 
     def select_all_pages(self):
         if self.pages and len(self.selected_pages()) == len(self.pages):
@@ -1027,13 +1240,14 @@ class ScanSection(Page, SectionCore):
     def move_pages(self, src, target):
         """Put the page (or the selection it belongs to) at target's place;
         target None = the end."""
-        if src not in self.pages:
+        if src not in self.pages or not self.can_edit_pages():
             return
         selection = self.selected_pages()
         block = selection if src in selection else [src]
         if target in block:
             return
-        rest = [p for p in self.pages if p not in block]
+        moved = set(block)
+        rest = [p for p in self.pages if p not in moved]
         if target is None or target not in rest:
             at = len(rest)
         else:
@@ -1044,7 +1258,7 @@ class ScanSection(Page, SectionCore):
         if order == self.pages:
             return
         self.pages[:] = order
-        core.ScanSessionStore.save(self.pages)
+        self._save_pages()
         self.grid.model().reset()
         self.select_pages(block)
         self.pages_changed()
@@ -1147,10 +1361,11 @@ class ScanSection(Page, SectionCore):
             return
         selection = self.selected_pages()
         self.pages[:] = [mapping.get(p, p) for p in self.pages]
-        core.ScanSessionStore.save(self.pages)
+        self._save_pages()
         self.grid.model().reset()
         self.select_pages([mapping.get(p, p) for p in selection])
         for old, new in mapping.items():
+            self._thumb_tickets.pop(("page", old), None)
             self.grid.model().thumbs.pop(old, None)
             self.request_thumb(new, (THUMB_W, THUMB_H), ("page", new))
         self.pages_changed()
@@ -1179,39 +1394,48 @@ class ScanSection(Page, SectionCore):
         self.remove_pages()
 
     def remove_pages(self):
-        if self.is_running:
+        if self.is_running or not self.can_edit_pages():
             return
         selection = self.selected_pages()
         if not selection:
             self.show_toast(t("select_pages_first"), "warn")
             return
-        for path in selection:
-            core.ScanSessionStore.recover_page(path)
-            if path in self.pages:
-                self.pages.remove(path)
-            self.grid.model().thumbs.pop(path, None)
-        core.ScanSessionStore.save(self.pages)
-        self.grid.model().reset()
-        self.pages_changed()
-        self.update_recovery()
+        self._remove_to_recovery(selection)
 
     def clear_pages(self):
-        if self.is_running:
+        if self.is_running or not self.can_edit_pages():
             return
-        for path in self.pages:
-            core.ScanSessionStore.recover_page(path)
-        self.pages.clear()
-        self.grid.model().thumbs.clear()
-        core.ScanSessionStore.save(self.pages)
+        self._remove_to_recovery(self.pages)
+
+    def _remove_to_recovery(self, paths):
+        if not paths:
+            return
+        try:
+            count = core.ScanSessionStore.recover_many(paths)
+        except OSError as error:
+            core._log_exc("scan recovery", error)
+            self.show_toast(str(error), "err")
+            return
+        removed = set(paths)
+        self.pages[:] = [p for p in self.pages if p not in removed]
+        for path in removed:
+            self._thumb_tickets.pop(("page", path), None)
+            self.grid.model().thumbs.pop(path, None)
         self.grid.model().reset()
         self.pages_changed()
-        self.update_recovery()
+        self.update_recovery(count)
 
     # ------------------------------------------------------------------ saving
-    def ensure_folder(self) -> str:
+    def ensure_folder(self, *, fallback=True) -> str:
         folder = self.folder_edit.text().strip() or str(Path.home() / "Documents" / "NexusScan")
+        if any(Path(folder).resolve().is_relative_to(Path(root).resolve())
+               for root in (core.ScanSessionStore.DIR, core.TEMP_DIR)):
+            raise PermissionError(_tr("Выберите папку вне временного хранилища.",
+                                      "Choose a folder outside temporary storage."))
         ok, err = core.ensure_writable_dir(folder)
         if not ok:
+            if not fallback:
+                raise PermissionError(err or t("error"))
             folder = str(Path.home() / "Documents" / "NexusScan")
             ok2, err2 = core.ensure_writable_dir(folder)
             if not ok2:
@@ -1220,7 +1444,7 @@ class ScanSection(Page, SectionCore):
             self._log(f"⚠ {err} → {folder}")
         return folder
 
-    def save_one_pdf(self):
+    def save_one_pdf(self, *, close_after=False):
         if not self._can_begin():
             return
         if not self.pages:
@@ -1229,7 +1453,7 @@ class ScanSection(Page, SectionCore):
         if self.is_running:
             return
         try:
-            folder = self.ensure_folder()
+            folder = self.ensure_folder(fallback=not close_after)
         except Exception as error:
             self.show_toast(str(error), "err")
             return
@@ -1245,6 +1469,7 @@ class ScanSection(Page, SectionCore):
         q = self.msg_queue
 
         def work():
+            complete = False
             try:
                 core.TEMP_DIR.mkdir(parents=True, exist_ok=True)
                 q.put(("log", f"→ PDF ({len(pages)})…"))
@@ -1284,6 +1509,7 @@ class ScanSection(Page, SectionCore):
                 if open_after:
                     q.put(("open_folder", folder))
                 q.put(("progress", 1, t("done")))
+                complete = not skipped and _added >= len(pages) and not core.stop_flag.is_set()
             except Exception as error:
                 core._log_exc("scan save pdf", error)
                 q.put(("toast", str(error)[:160], "err", None))
@@ -1293,7 +1519,7 @@ class ScanSection(Page, SectionCore):
                         os.unlink(raw_pdf)
                 except Exception:
                     pass
-                q.put(("save_end", None))
+                q.put(("save_end", pages if complete else None, close_after))
         self._start_task(work)
 
     def save_jpg(self):
@@ -1319,6 +1545,7 @@ class ScanSection(Page, SectionCore):
         plain = self._plain_jpg
 
         def work():
+            complete = False
             try:
                 ok_n = 0
                 stamp = datetime.now().strftime("%H%M%S")
@@ -1345,8 +1572,9 @@ class ScanSection(Page, SectionCore):
                                   "count": ok_n, "saved_mb": 0, "folder": folder})
                 if open_after:
                     q.put(("open_folder", folder))
+                complete = ok_n == len(pages) and not core.stop_flag.is_set()
             finally:
-                q.put(("save_end", None))
+                q.put(("save_end", pages if complete else None, False))
         self._start_task(work)
 
     @staticmethod
@@ -1358,24 +1586,33 @@ class ScanSection(Page, SectionCore):
         if self._thumb_q is None:
             self._thumb_q = queue.Queue()
             self._start_task(self._thumb_worker, name="thumbnails")
-        self._thumb_q.put((path, size, key))
+        ticket = object()
+        self._thumb_tickets[key] = ticket
+        self._thumb_q.put((path, size, key, ticket))
 
     def _thumb_worker(self):
         while True:
             item = self._thumb_q.get()
             if item is None or core.app_closing.is_set():
                 return
-            path, size, key = item
+            path, size, key, ticket = item
+            if self._thumb_tickets.get(key) is not ticket:
+                continue
             try:
                 px2 = (size[0] * 2, size[1] * 2)
                 image = core.ScanSessionStore.open_image(path, (px2[0] * 2, px2[1] * 2)).convert("RGB")
                 image.thumbnail(px2, Image.Resampling.LANCZOS)
-                self.msg_queue.put(("thumb", key, image, size))
+                if self._thumb_tickets.get(key) is ticket:
+                    self.msg_queue.put(("thumb", (key, ticket), image, size))
             except Exception as error:
                 core._log_exc("thumb worker", error)
 
     # ------------------------------------------------------------------ core hooks
-    def ui_thumb(self, key, pil, size):
+    def ui_thumb(self, request, pil, size):
+        key, ticket = request
+        if self._thumb_tickets.get(key) is not ticket:
+            return
+        self._thumb_tickets.pop(key)
         kind, ident = key
         if kind == "recovery":
             window = self._recovery_window
@@ -1432,6 +1669,23 @@ class ScanSection(Page, SectionCore):
             self._add_scanned_page(item[1])
         elif kind == "scan_finished":
             self._finish_scan(item[1])
+        elif kind == "scan_imported":
+            self._append_imported(item[1])
+        elif kind == "scan_import_end":
+            _, skipped, error, stopped = item
+            self.is_running = False
+            self.ui_running(False)
+            self.ui_busy(False)
+            self.ui_progress(0 if stopped or error else 1)
+            if error:
+                self.set_status(t("error"), "err")
+                self.show_toast(error, "err")
+            elif stopped:
+                self.set_status(t("stopped"), "warn")
+            else:
+                self.set_status(t("ready"))
+                if skipped:
+                    self.show_toast(t("skipped_n").format(n=skipped), "warn")
         elif kind == "scan_rotated":
             self.apply_rotation(item[1])
         elif kind == "scan_refresh":
@@ -1442,13 +1696,18 @@ class ScanSection(Page, SectionCore):
         elif kind == "save_end":
             self.is_running = False
             self.ui_running(False)
+            if item[1] == self.pages and self._save_pages(exported=True) and item[2]:
+                if _needs_review(self):
+                    self.show_recovery()
+                else:
+                    QTimer.singleShot(0, self.window().close)
         elif kind == "scan_recovered":
             self._recovery_busy = False
             new = [p for p in dict.fromkeys(item[1]) if p not in self.pages]
             self.pages.extend(new)
             restored = set(item[1])
             self._transient_recovery = [r for r in self._transient_recovery if r["path"] not in restored]
-            core.ScanSessionStore.save(self.pages)
+            self._save_pages()
             self.grid.model().appended(len(new))
             for path in new:
                 self.request_thumb(path, (THUMB_W, THUMB_H), ("page", path))
@@ -1477,6 +1736,7 @@ class ScanSection(Page, SectionCore):
         if self._job is not None:
             self._job.cancel()
         self._pages_q.put(None)
+        self._thumb_tickets.clear()
         if self._thumb_q is not None:
             self._thumb_q.put(None)
         self._poll.stop()

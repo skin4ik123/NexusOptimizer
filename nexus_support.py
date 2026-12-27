@@ -77,7 +77,7 @@ def available_memory():
     return 1 << 30
 
 
-def resource_workers(requested, paths, kind):
+def resource_workers(requested, paths, kind, stop=None):
     """Leave RAM for Windows, the UI, native decoders and encoder buffers."""
     requested = max(1, int(requested))
     estimate = 384 << 20
@@ -88,6 +88,8 @@ def resource_workers(requested, paths, kind):
     elif kind == "image":
         from PIL import Image
         for path in paths:
+            if stop is not None and stop.is_set():
+                return 1
             try:
                 with Image.open(path) as image:
                     estimate = max(estimate, image.width * image.height * 12 + (96 << 20))

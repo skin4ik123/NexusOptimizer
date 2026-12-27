@@ -21,6 +21,13 @@ def _image_ok(path, expected_size):
         return False
 
 
+def _smart_sample(image):
+    # Preserve the historical conversion for palettes, transparency and high
+    # bit depths. The RGB round trip used two extra full-resolution buffers.
+    rgb = image if image.mode == "RGB" else image.convert("RGBA").convert("RGB")
+    return rgb.resize((48, 48), Image.Resampling.BILINEAR)
+
+
 def compress_image(ctx, inp, out, quality, max_side, fmt, smart, effort="balanced", target_bytes=0):
     orig = 0
     try:
@@ -89,7 +96,7 @@ def compress_image(ctx, inp, out, quality, max_side, fmt, smart, effort="balance
                 image = image.convert("I;16")
             else:
                 image.thumbnail((maximum, maximum), Image.Resampling.LANCZOS, reducing_gap=2.0)
-        small = image.convert("RGBA").convert("RGB").resize((48, 48), Image.Resampling.BILINEAR) if smart else None
+        small = _smart_sample(image) if smart else None
         photo_like = not smart or sum(ImageStat.Stat(small).stddev) > 42 or (small.getcolors(600) is None)
         q = max(15, min(95, ctx.safe_int(quality, 75)))
         if smart and not photo_like and fmt == "JPEG":
@@ -303,8 +310,28 @@ def compress_pdf(ctx, inp, out, preset, dpi, quality, gray, resolved=None,
             stage.__exit__(None, None, None)
 
 
+def _preview_png(ctx, page):
+    # Two worst-case RGB PNGs plus base64 fit the 32 MiB IPC budget.
+    zoom = min(2.0, 1800 / max(page.rect.width, page.rect.height))
+    pixels = page.get_pixmap(matrix=ctx.fitz.Matrix(zoom, zoom), alpha=False)
+    return base64.b64encode(pixels.tobytes("png")).decode("ascii")
+
+
 def pdf_preview(ctx, payload):
-    """Compare actual first-page compression in the native worker process."""
+    """Compare a sample, or the original and the already published result."""
+    if payload.get("original"):
+        before, after = payload["original"], payload["input"]
+        # Keep user-owned files out of the temporary sample's cleanup block.
+        with ctx.fitz.open(before) as source, ctx.fitz.open(after) as result:
+            pages = source.page_count
+            if not pages or pages != result.page_count:
+                raise ValueError("err_bad_result")
+            page_index = max(0, min(int(payload.get("page", 0)), pages - 1))
+            images = [_preview_png(ctx, doc[page_index]) for doc in (source, result)]
+        return {"images": images, "original_bytes": os.path.getsize(before),
+                "new_bytes": os.path.getsize(after), "pages": pages, "page": page_index,
+                "sample": False, "status": "OK"}
+
     ctx.TEMP_DIR.mkdir(parents=True, exist_ok=True)
     original = str(ctx.TEMP_DIR / f"preview_{time.time_ns()}.pdf")
     output = str(ctx.TEMP_DIR / f"preview_result_{time.time_ns()}.pdf")
@@ -324,11 +351,7 @@ def pdf_preview(ctx, payload):
         images = []
         for path in (original, output if result[1] else original):
             with ctx.fitz.open(path) as document:
-                page = document[0]
-                # Two worst-case RGB PNGs plus base64 fit the 32 MiB IPC budget.
-                zoom = min(2.0, 1800 / max(page.rect.width, page.rect.height))
-                pixels = page.get_pixmap(matrix=ctx.fitz.Matrix(zoom, zoom), alpha=False)
-                images.append(base64.b64encode(pixels.tobytes("png")).decode("ascii"))
+                images.append(_preview_png(ctx, document[0]))
         return {"images": images, "original_bytes": result[3], "new_bytes": result[4],
                 "pages": pages, "page": page_index, "sample": True, "status": result[2]}
     finally:
@@ -337,7 +360,8 @@ def pdf_preview(ctx, payload):
 
 
 def compress_video(ctx, inp, out, codec, crf, preset, max_height, audio_kbps,
-                   container="MP4", use_hw=True, progress_cb=None, strip_metadata=True):
+                   container="MP4", use_hw=True, progress_cb=None, strip_metadata=True,
+                   encoder_cb=None):
     orig = 0
     try:
         if not os.path.isfile(inp):
@@ -361,14 +385,16 @@ def compress_video(ctx, inp, out, codec, crf, preset, max_height, audio_kbps,
         attempts = list(attempts) + [None] + (["libaom"] if codec == "AV1" else [])
         with AtomicOutput(out, ctx.TEMP_DIR, ctx.stop_flag) as stage:
             code, error = -1, b""
-            for attempt, encoder in enumerate(attempts):
+            previous = None
+            for encoder in attempts:
                 stage.check_cancelled()
                 command = [ff, "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
                            "-progress", "pipe:1", "-stats_period", "0.2", "-i", inp,
                            "-map", "0:v:0", "-map_metadata", "-1" if strip_metadata else "0"]
                 if cont == ".mp4":
                     command += ["-movflags", "+faststart"]
-                command += ctx._video_codec_args(codec, encoder, crf, preset or "medium", cont)
+                video_args = ctx._video_codec_args(codec, encoder, crf, preset or "medium", cont)
+                command += video_args
                 if max_height and int(max_height) > 0:
                     from nexus_support import limited_video_scale
                     command += ["-vf", limited_video_scale(max(2, int(max_height)))]
@@ -383,15 +409,24 @@ def compress_video(ctx, inp, out, codec, crf, preset, max_height, audio_kbps,
                 if cont == ".mkv":
                     command += ["-map", "0:s?", "-c:s", "copy"]
                 command.append(stage.path)
-                label = f"{encoder or 'cpu'} "
-                code, error = ctx._run_ff(command, label, duration, progress_cb)
+                # Report the encoder from the real command, including software
+                # alternatives and short clips that never emit out_time.
+                name = video_args[video_args.index("-c:v") + 1]
+                device = "CPU" if encoder in (None, "libaom") else "GPU"
+                if name.endswith("_mf"):
+                    # Media Foundation does not guarantee a hardware transform.
+                    device = "MF"
+                if encoder_cb:
+                    encoder_cb(codec, cont[1:], device, name, previous)
+                if previous and progress_cb:
+                    progress_cb(0.0, f"{previous} → {device} · {name}")
+                code, error = ctx._run_ff(command, f"{device} · {name} ", duration, progress_cb)
                 stage.check_cancelled()
                 if code == 0 and os.path.getsize(stage.path) > 1000:
                     break
                 ctx.log.warning("encoder %s failed: %s", encoder or "software",
                                 error[-300:].decode("utf-8", "ignore"))
-                if progress_cb and attempt + 1 < len(attempts):
-                    progress_cb(0.01, ctx.t("hw_fallback"))
+                previous = name
             if code or os.path.getsize(stage.path) <= 1000:
                 return inp, False, "FFmpeg: " + error[-220:].decode("utf-8", "ignore"), orig, 0
             # Validate duration and decoded first/last frames before publishing.

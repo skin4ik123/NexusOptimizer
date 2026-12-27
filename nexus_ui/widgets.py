@@ -638,6 +638,8 @@ class FileListModel(QAbstractListModel):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.paths: list = []
+        self.rows = {}
+        self.request_thumb = None
         self.info: dict = {}     # path -> dict(state, progress, chip, chip_kind, right, right_accent, thumb, size)
 
     def rowCount(self, parent=QModelIndex()):
@@ -647,7 +649,10 @@ class FileListModel(QAbstractListModel):
         if not index.isValid() or index.row() >= len(self.paths):
             return None
         path = self.paths[index.row()]
-        if role in (self.PathRole, Qt.ItemDataRole.ToolTipRole):
+        if role == Qt.ItemDataRole.ToolTipRole:
+            encoder = self.info.get(path, {}).get("encoder")
+            return f"{path}\n{encoder}" if encoder else path
+        if role == self.PathRole:
             return path
         if role == Qt.ItemDataRole.DisplayRole:
             return os.path.basename(path)
@@ -656,6 +661,7 @@ class FileListModel(QAbstractListModel):
     def set_paths(self, paths):
         self.beginResetModel()
         self.paths = list(paths)
+        self.rows = {p: i for i, p in enumerate(self.paths)}
         keep = set(self.paths)
         for path in self.paths:
             self.info.setdefault(path, {"state": "new"})
@@ -668,6 +674,7 @@ class FileListModel(QAbstractListModel):
             return
         self.beginInsertRows(QModelIndex(), len(self.paths), len(self.paths) + len(paths) - 1)
         for path in paths:
+            self.rows[path] = len(self.paths)
             self.paths.append(path)
             self.info.setdefault(path, {"state": "new"})
         self.endInsertRows()
@@ -678,6 +685,7 @@ class FileListModel(QAbstractListModel):
             # many rows: one reset instead of a signal (and a list shift) per row
             self.beginResetModel()
             self.paths = [p for p in self.paths if p not in gone]
+            self.rows = {p: i for i, p in enumerate(self.paths)}
             for path in gone:
                 self.info.pop(path, None)
             self.endResetModel()
@@ -686,12 +694,14 @@ class FileListModel(QAbstractListModel):
             if self.paths[row] in gone:
                 self.beginRemoveRows(QModelIndex(), row, row)
                 self.info.pop(self.paths.pop(row), None)
+                self.rows = {p: i for i, p in enumerate(self.paths)}
                 self.endRemoveRows()
 
     def rename(self, old, new):
-        if old not in self.paths:
+        row = self.rows.pop(old, None)
+        if row is None:
             return
-        row = self.paths.index(old)
+        self.rows[new] = row
         self.paths[row] = new
         self.info[new] = self.info.pop(old, {"state": "new"})
         self.changed(new)
@@ -704,9 +714,29 @@ class FileListModel(QAbstractListModel):
         self.changed(path)
 
     def changed(self, path):
-        if path in self.paths:
-            index = self.index(self.paths.index(path))
+        row = self.rows.get(path)
+        if row is not None:
+            index = self.index(row)
             self.dataChanged.emit(index, index)
+
+    def update_many(self, paths, **values):
+        """Batch notifications for contiguous rows, also after sorting."""
+        rows = []
+        for path in paths:
+            row = self.rows.get(path)
+            if row is not None:
+                self.info[path].update(values)
+                rows.append(row)
+        if not rows:
+            return
+        rows.sort()
+        start = last = rows[0]
+        for row in rows[1:]:
+            if row != last + 1:
+                self.dataChanged.emit(self.index(start), self.index(last))
+                start = row
+            last = row
+        self.dataChanged.emit(self.index(start), self.index(last))
 
 
 class FileItemDelegate(QStyledItemDelegate):
@@ -742,6 +772,9 @@ class FileItemDelegate(QStyledItemDelegate):
         # thumbnail or extension badge
         thumb_rect = QRectF(rect.left() + 12, rect.center().y() - 21, 42, 42)
         thumb = info.get("thumb")
+        if thumb is None and model.request_thumb and not info.get("requested"):
+            info["requested"] = True
+            model.request_thumb(path)
         if isinstance(thumb, QPixmap) and not thumb.isNull():
             clip = QPainterPath()
             clip.addRoundedRect(thumb_rect, 5, 5)

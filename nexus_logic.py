@@ -11,13 +11,20 @@ import os
 import queue
 import threading
 import time
-from concurrent.futures import as_completed
+from concurrent.futures import FIRST_COMPLETED, wait
 from datetime import datetime
 from typing import Callable, List, Optional
 
 import NexusPDFOptimizer as core
 
-SECTION_EXTS = {"pdf": {".pdf"}}
+def file_section(ext):
+    if ext == ".pdf":
+        return "pdf"
+    if ext in core.IMAGE_EXTS:
+        return "img"
+    if ext in core.VIDEO_EXTS:
+        return "vid"
+    return None
 
 
 def classify_paths(paths: List[str]) -> Optional[str]:
@@ -26,12 +33,9 @@ def classify_paths(paths: List[str]) -> Optional[str]:
     counts = {"pdf": 0, "img": 0, "vid": 0}
 
     def bump(ext):
-        if ext == ".pdf":
-            counts["pdf"] += 1
-        elif ext in core.IMAGE_EXTS:
-            counts["img"] += 1
-        elif ext in core.VIDEO_EXTS:
-            counts["vid"] += 1
+        key = file_section(ext)
+        if key:
+            counts[key] += 1
 
     for path in paths:
         if os.path.isdir(path):
@@ -47,6 +51,15 @@ def classify_paths(paths: List[str]) -> Optional[str]:
     best = max(counts, key=counts.get)
     core.log.info("routed %d path(s) -> %s %s", len(paths), best, counts)
     return best if counts[best] > 0 else None
+
+
+def plan_output(inp, extension, outdir, template, reserved=None):
+    """One naming rule for the preview and the worker's frozen settings."""
+    output = os.path.join(outdir or os.path.dirname(inp), core.apply_rename(template, inp) + extension)
+    same = not outdir and os.path.normcase(os.path.abspath(output)) == os.path.normcase(os.path.abspath(inp))
+    if same:
+        output = os.path.splitext(inp)[0] + ".__nexus_tmp__" + extension
+    return core.next_output(output, reserved), same
 
 
 class TaskHost:
@@ -81,11 +94,15 @@ class SectionCore:
         self.files: List[str] = []
         self.is_running = False
         self.msg_queue: queue.Queue = queue.Queue()
-        self._futures = []
         self._selected: set = set()
         self._sizes: dict = {}
-        self._states: dict = {}       # path -> new/queued/run/prog/done/warn/unchanged/limit/fail
+        self._states: dict = {}
         self._added_seq: dict = {}
+        self._positions = {}
+        self._originals = {}
+        self._details = {}
+        self._batch_paths = []
+        self._force_all = False
         self._seq_counter = 0
         self._busy = False
         self._preview_busy = False
@@ -109,6 +126,7 @@ class SectionCore:
     def ui_summary(self, text: str): pass
     def ui_thumb(self, key, pil, size): pass
     def ui_section_message(self, item): pass
+    def ui_other_files(self, groups, added, skipped): pass
 
     # ---- options the window provides ----------------------------------------
     def opt_outdir(self) -> str: return ""
@@ -176,39 +194,108 @@ class SectionCore:
             core.kill_active_processes()
         except Exception:
             pass
-        for future in self._futures:
-            try:
-                future.cancel()
-            except Exception:
-                pass
 
     # ---- file list -----------------------------------------------------------------
-    def _collect_paths(self, path) -> List[str]:
-        return core.collect_files(path, self.EXTS, self.opt_recurse())
-
-    def add_paths(self, paths: List[str]) -> List[str]:
-        known = set(self.files)
+    def _append_entries(self, entries, *, sort=True):
         fresh = []
-        for path in paths:
-            for found in self._collect_paths(path):
-                found = os.path.normpath(found)
-                if found not in known:
-                    known.add(found)
-                    self.files.append(found)
-                    self._seq_counter += 1
-                    self._added_seq[found] = self._seq_counter
-                    try:
-                        self._sizes[found] = os.path.getsize(found)
-                    except OSError:
-                        self._sizes[found] = 0
-                    self._states[found] = "new"
-                    fresh.append(found)
+        for path, size in entries:
+            if path in self._positions:
+                continue
+            self._positions[path] = len(self.files)
+            self.files.append(path)
+            self._seq_counter += 1
+            self._added_seq[path] = self._seq_counter
+            self._sizes[path] = size
+            self._states[path] = "new"
+            fresh.append(path)
         if fresh:
             self.ui_files_added(fresh)
-            self.apply_sort(self.sort_mode())
+            if sort:
+                self.apply_sort(self.sort_mode())
             self.ui_count_changed()
-            self._log(f"+ {len(fresh)}")
         return fresh
+
+    def add_paths(self, paths: List[str]) -> List[str]:
+        if not paths:
+            return []
+        paths = [os.path.normpath(os.fspath(p)) for p in paths]
+        # Small directly supplied lists are immediately available to callers.
+        # Directory traversal, large drops and network paths run off the GUI.
+        if len(paths) > 320 or any(os.path.splitext(p)[1].lower() not in self.EXTS
+                                   or p.startswith(("//", "\\")) for p in paths):
+            return self.import_paths(paths)
+        entries = []
+        for path in paths:
+            try:
+                if os.path.isdir(path):
+                    return self.import_paths(paths)
+                entries.append((path, os.path.getsize(path)))
+            except OSError:
+                continue
+        fresh = self._append_entries(entries)
+        self._log(f"+ {len(fresh)}")
+        return fresh
+
+    def import_paths(self, paths):
+        if not self._can_begin():
+            return []
+        self.is_running = True
+        self.ui_running(True)
+        self.ui_status(core.t("discovering"))
+        self.ui_busy(True)
+        self._import_added = 0
+        self._start_task(self._read_paths, (tuple(paths), self.opt_recurse()), name="import")
+        return []
+
+    def _read_paths(self, paths, recurse):
+        batch = []
+        other = {}
+        skipped = 0
+
+        def accept(path):
+            nonlocal skipped
+            ext = os.path.splitext(path)[1].lower()
+            key = file_section(ext)
+            if key is None:
+                skipped += 1
+                return
+            try:
+                size = os.path.getsize(path)
+                if ext not in self.EXTS:
+                    other.setdefault(key, []).append((path, size))
+                    return
+                batch.append((path, size))
+            except OSError:
+                skipped += 1
+            if len(batch) == 256:
+                self.msg_queue.put(("import_rows", batch.copy()))
+                batch.clear()
+
+        def inaccessible(_error):
+            nonlocal skipped
+            skipped += 1
+
+        for path in paths:
+            if core.stop_flag.is_set():
+                break
+            path = os.path.normpath(path)
+            if not os.path.isdir(path):
+                accept(path)
+                continue
+            for folder, dirs, names in os.walk(path, onerror=inaccessible):
+                dirs[:] = [d for d in dirs if d.lower() != "original"] if recurse else []
+                for name in names:
+                    if core.stop_flag.is_set():
+                        break
+                    if not name.startswith("_original_"):
+                        accept(os.path.join(folder, name))
+                if core.stop_flag.is_set():
+                    break
+        self.msg_queue.put(("import_rows", batch))
+        self.msg_queue.put(("import_end", skipped, core.stop_flag.is_set(), other))
+
+    def _reindex(self):
+        self._positions = {p: i for i, p in enumerate(self.files)}
 
     def sort_mode(self) -> str:
         return "added"
@@ -222,9 +309,12 @@ class SectionCore:
         else:
             self.files.sort(key=lambda p: self._added_seq.get(p, 0))
         if self.files != before:
+            self._reindex()
             self.ui_order_changed()
 
     def remove_selected(self):
+        if self.is_running:
+            return
         targets = [p for p in self.files if p in self._selected]
         if not targets:
             return
@@ -233,6 +323,8 @@ class SectionCore:
         self.ui_count_changed()
 
     def clear_files(self):
+        if self.is_running:
+            return
         gone = list(self.files)
         self._forget_many(gone)
         self._selected.clear()
@@ -243,43 +335,46 @@ class SectionCore:
         """_forget for many paths in one pass (10 000 files: no quadratic list.remove)."""
         gone = set(paths)
         for path in gone:
+            self._originals.pop(path, None)
+            self._details.pop(path, None)
             self._sizes.pop(path, None)
             self._added_seq.pop(path, None)
             self._states.pop(path, None)
             self._selected.discard(path)
         self.files[:] = [p for p in self.files if p not in gone]
+        self._reindex()
 
-    def _forget(self, path):
-        self._sizes.pop(path, None)
-        self._added_seq.pop(path, None)
-        self._states.pop(path, None)
-        self._selected.discard(path)
-        if path in self.files:
-            self.files.remove(path)
-
-    def retarget(self, old: str, new: str):
-        """The list entry follows its result after the original was moved."""
+    def retarget(self, old, new, original=None, size=None):
+        """Remember the actual pair, even when publishing under the old name."""
         new = os.path.normpath(new)
-        if old == new or old not in self.files:
+        if old not in self._positions:
             return
-        if new in self.files:
-            self._forget(old)
-            self.ui_files_removed([old])
-            self.ui_count_changed()
-            return
-        self.files[self.files.index(old)] = new
-        for table in (self._added_seq, self._states):
-            if old in table:
-                table[new] = table.pop(old)
-        self._sizes.pop(old, None)
-        try:
-            self._sizes[new] = os.path.getsize(new)
-        except OSError:
-            self._sizes[new] = 0
-        if old in self._selected:
-            self._selected.discard(old)
-            self._selected.add(new)
-        self.ui_row_retarget(old, new)
+        if old != new:
+            if new in self._positions:
+                self._forget_many([old])
+                self.ui_files_removed([old])
+                self.ui_count_changed()
+                return
+            row = self._positions.pop(old)
+            self.files[row] = new
+            self._positions[new] = row
+            for table in (self._added_seq, self._states, self._details):
+                if old in table:
+                    table[new] = table.pop(old)
+            self._sizes.pop(old, None)
+            self._originals.pop(old, None)
+            if old in self._selected:
+                self._selected.discard(old)
+                self._selected.add(new)
+            self.ui_row_retarget(old, new)
+        self._sizes[new] = size or 0
+        self._originals[new] = original or old
+
+    def pending_paths(self, all_files=False):
+        selected = self._selected
+        return [path for path in self.files
+                if (all_files or not selected or path in selected)
+                and self._states.get(path) not in ("done", "warn")]
 
     def set_state(self, path: str, state: str, data=None):
         current = self._states.get(path)
@@ -288,28 +383,39 @@ class SectionCore:
         if state == "queued" and current in ("done", "warn", "unchanged", "limit", "fail"):
             return
         self._states[path] = state
+        self._details[path] = data
         self.ui_row_state(path, state, data)
 
     # ---- batch -----------------------------------------------------------------------
-    def _preflight_files(self, snapshot: list) -> list:
-        """Drop vanished files, check the destination folder and free space."""
-        ok, skipped = core.filter_existing_files(snapshot)
-        for message in skipped[:15]:
-            self._log(f"⚠ {message}")
-        if skipped and len(skipped) > 15:
-            self._log(f"⚠ … +{len(skipped) - 15}")
+    def _preflight_files(self, snapshot, outdir):
+        """Worker-side checks. Never consult widgets from here."""
+        q = self.msg_queue
+        ok = []
+        skipped = 0
+        for path in snapshot:
+            if core.stop_flag.is_set():
+                return []
+            keep, messages = core.filter_existing_files([path])
+            if keep:
+                ok.append(path)
+            else:
+                skipped += 1
+                q.put(("file", path, "fail", messages[0] if messages else "err_not_found"))
+                if skipped <= 15:
+                    q.put(("log", "⚠ " + messages[0]))
+        if skipped > 15:
+            q.put(("log", f"⚠ … +{skipped - 15}"))
         if not ok:
-            self.show_toast(core.t("no_avail_files"), "warn")
+            q.put(("error", core.t("no_avail_files")))
             return []
-        folder = self._outdir() or os.path.dirname(ok[0])
+        folder = outdir or os.path.dirname(os.path.abspath(ok[0]))
         writable, error = core.ensure_writable_dir(folder)
         if not writable:
-            self.show_toast(error or "Cannot write", "err")
+            q.put(("error", error or core.t("err_no_access")))
             return []
-        probe = os.path.join(folder, "probe")
-        average = sum(os.path.getsize(p) for p in ok[:20]) // max(1, min(20, len(ok)))
-        if not core.ensure_disk_space(probe, average + 10 * 1024 * 1024):
-            self.show_toast(core.t("disk_low"), "err")
+        average = sum(os.path.getsize(p) for p in ok[:20]) // min(20, len(ok))
+        if not core.ensure_disk_space(os.path.join(folder, "probe"), average + 10 * 1024 * 1024):
+            q.put(("error", core.t("disk_low")))
             return []
         return ok
 
@@ -322,19 +428,18 @@ class SectionCore:
         core.stop_flag.clear()
         # Compressed rows point at their result: a second pass would compress
         # the result again and move it to original/.
-        pending = [p for p in self.files if self._states.get(p) not in ("done", "warn")]
+        pending = self.pending_paths(self._force_all)
         if not pending:
             self.show_toast(core.t("all_processed"), "warn")
             return False
-        snapshot = self._preflight_files(pending)
-        if not snapshot:
-            return False
+        self._batch_paths = pending
+        snapshot = list(pending)
         outdir = self._outdir()
         if outdir:
             self._log("ℹ " + core.t("outdir_note"))
         self.is_running = True
         self.ui_running(True)
-        self.ui_progress(0.0)
+        self.ui_progress(0.0, core.t("preparing"))
         self._log(f"——— {mode} ———")
         move = bool(self.opt_move()) and not outdir
         template = (self.opt_template() or "").strip()
@@ -343,47 +448,45 @@ class SectionCore:
                          name="batch")
         return True
 
-    @staticmethod
-    def _real_out(out: str) -> str:
-        """Actual result name (the container or format may change the extension)."""
-        if os.path.isfile(out):
-            return out
-        base = os.path.splitext(out)[0]
-        for ext in (".mp4", ".webm", ".mkv", ".avi", ".jpg", ".webp", ".png", ".pdf"):
-            if os.path.isfile(base + ext):
-                return base + ext
-        return out
-
     def _batch_worker(self, snapshot, ext_fn, serial_fn, workers, mode, single_fn, outdir, move, template):
         q = self.msg_queue
         t = core.t
+        requested = len(snapshot)
+        q.put(("file_all", list(snapshot)))
+        snapshot = self._preflight_files(snapshot, outdir)
+        if core.stop_flag.is_set():
+            q.put(("stopped", None))
+            return
+        if not snapshot:
+            return
         total = len(snapshot)
-        changed = unchanged = failed = warnings = saved = moved = processed = 0
+        if workers > 1 and total > 1:
+            kind = {"PDF": "pdf", "Photo": "image", "Video": "video"}[mode]
+            workers = core.resource_workers(min(workers, total), snapshot, kind, stop=core.stop_flag)
+        changed = unchanged = warnings = saved = moved = 0
+        failed = processed = requested - total
         names = []
         busy_originals = []
         folder = outdir or os.path.dirname(snapshot[0])
         tasks, planned = [], set()
+        restore = set()
         for inp in snapshot:
-            directory = outdir or os.path.dirname(inp)
-            out = os.path.join(directory, core.apply_rename(template, inp) + ext_fn(inp))
-            if not outdir and core.paths_alias(inp, out):
-                stem, extension = os.path.splitext(out)
-                out = stem + ".__nexus_tmp__" + extension
-            out = core.unique_out_path(out)
-            while os.path.normcase(out) in planned:
-                stem, extension = os.path.splitext(out)
-                out = core.unique_out_path(stem + "_2" + extension)
-            planned.add(os.path.normcase(out))
+            if core.stop_flag.is_set():
+                q.put(("stopped", None))
+                return
+            out, same_name = plan_output(inp, ext_fn(inp), outdir, template, planned)
+            if same_name:
+                restore.add(inp)
             tasks.append((inp, out))
-        q.put(("file_all", list(snapshot)))
 
         def handle(result, hint):
             nonlocal changed, unchanged, failed, warnings, saved, moved, processed
             inp, ok, message, orig, new = result
+            if message == "stopped":
+                return
             processed += 1
             if ok:
                 changed += 1
-                names.append(os.path.basename(hint))
                 saved += max(0, orig - new)
                 warning = message == "OK_TARGET_MISSED"
                 warnings += int(warning)
@@ -391,14 +494,19 @@ class SectionCore:
                 q.put(("log", f"✓ {os.path.basename(inp)}  {core.human_size(orig)} → {core.human_size(new)}"))
                 if warning:
                     q.put(("log", "⚠ " + t("target_missed")))
-                result_path = hint
+                original, result_path = inp, hint
                 if not outdir:
-                    preserved, result_path = core.finalize_output(inp, hint, move)
-                    moved += int(preserved)
-                    if not preserved and os.path.isfile(inp):
-                        busy_originals.append(inp)
-                if os.path.isfile(result_path):
-                    q.put(("file_result", inp, result_path))
+                    original, result_path = core.finalize_output(inp, hint, move, restore_name=inp in restore,
+                                                               reserved=planned)
+                    if not original and os.path.isfile(inp):
+                        busy_originals.append((inp, result_path))
+                    moved += int(bool(original and original != inp))
+                names.append(os.path.basename(result_path))
+                q.put(("file_result", inp, result_path, original or inp, new))
+            elif message == "err_target_unreachable":
+                warnings += 1
+                q.put(("file", inp, "limit", None))
+                q.put(("log", "⚠ " + os.path.basename(inp) + " — " + core.tr_msg(message)))
             elif message == "err_no_gain":
                 unchanged += 1
                 q.put(("file", inp, "unchanged", None))
@@ -407,7 +515,7 @@ class SectionCore:
                 failed += 1
                 q.put(("file", inp, "fail", message))
                 q.put(("log", "✗ " + os.path.basename(inp) + " — " + core.tr_msg(message)))
-            q.put(("run_summary", processed, total, saved))
+            q.put(("run_summary", processed, requested, saved))
 
         try:
             if single_fn and total == 1:
@@ -418,7 +526,7 @@ class SectionCore:
                     q.put(("progress", min(0.99, fraction), text))
                     q.put(("file", inp, "prog", fraction))
                 result, hint = single_fn(inp, out, progress)
-                handle(result, self._real_out(hint))
+                handle(result, hint)
             elif workers > 1 and total > 1:
                 q.put(("log", f"{t('run_parallel')}{min(workers, total)}"))
                 with core.get_executor(max_workers=min(workers, total)) as executor:
@@ -427,41 +535,55 @@ class SectionCore:
                             return inp, False, "stopped", 0, 0
                         q.put(("file", inp, "run", None))
                         return serial_fn(inp, out, lambda fraction, text: q.put(("file", inp, "prog", fraction)))
-                    futures = {executor.submit(job, inp, out): (inp, out) for inp, out in tasks}
-                    self._futures = list(futures)
-                    for future in as_completed(futures):
-                        if core.stop_flag.is_set():
-                            for pending in futures:
-                                pending.cancel()
-                            break
-                        inp, out = futures[future]
-                        try:
-                            result = future.result()
-                        except Exception as error:
-                            result = (inp, False, str(error)[:120], 0, 0)
-                        handle(result, self._real_out(out))
-                        q.put(("progress", processed / total, f"{processed}/{total}"))
+                    # Bound queued work. Drain results already committed before
+                    # cancellation even when the stop flag wins the race.
+                    remaining = iter(tasks)
+                    active = {}
+
+                    def fill():
+                        while len(active) < workers and not core.stop_flag.is_set():
+                            pair = next(remaining, None)
+                            if pair is None:
+                                return
+                            active[executor.submit(job, *pair)] = pair
+
+                    fill()
+                    while active:
+                        completed, _ = wait(active, return_when=FIRST_COMPLETED)
+                        for future in completed:
+                            inp, out = active.pop(future)
+                            try:
+                                result = future.result()
+                            except core.ProcessingCancelled:
+                                continue
+                            except Exception as error:
+                                result = (inp, False, str(error)[:120], 0, 0)
+                            handle(result, out)
+                            q.put(("progress", processed / requested, f"{processed}/{requested}"))
+                        fill()
             else:
                 # one headless PDF process is reused for a serial batch too
                 with core.get_executor(max_workers=1) as executor:
-                    for index, (inp, out) in enumerate(tasks):
+                    for inp, out in tasks:
                         if core.stop_flag.is_set():
                             break
                         q.put(("file", inp, "run", None))
 
-                        def progress(fraction, text, i=index, path=inp):
-                            q.put(("progress", min(0.99, (i + fraction) / total), text))
+                        def progress(fraction, text, i=processed, path=inp):
+                            q.put(("progress", min(0.99, (i + fraction) / requested), text))
                             q.put(("file", path, "prog", fraction))
                         result = executor.submit(serial_fn, inp, out, progress).result()
-                        handle(result, self._real_out(out))
-                        q.put(("progress", processed / total, f"{processed}/{total}"))
+                        handle(result, out)
+                        q.put(("progress", processed / requested, f"{processed}/{requested}"))
             # Second chance once every file is done and nothing of ours reads
             # them any more; what still fails is reported, not left silently.
             not_moved = 0
-            for inp in busy_originals:
-                if not os.path.isfile(inp):
+            for inp, result_path in busy_originals:
+                if core.stop_flag.is_set() or not os.path.isfile(inp):
                     continue
-                if core.move_to_original(inp, 5.0) if move else core.protect_original(inp, 5.0):
+                actual = core.archive_original(inp, move, 5.0, planned)
+                if actual:
+                    q.put(("retained", result_path, actual))
                     moved += 1
                 else:
                     not_moved += 1
@@ -474,10 +596,12 @@ class SectionCore:
             if core.stop_flag.is_set():
                 q.put(("stopped", None))
             else:
-                q.put(("done", {"ok": changed + unchanged, "total": total, "saved": saved,
+                q.put(("done", {"ok": changed + unchanged, "total": requested, "saved": saved,
                                 "changed": changed, "unchanged": unchanged, "failed": failed,
                                 "warnings": warnings, "processed": processed, "moved": moved,
                                 "not_moved": not_moved, "folder": folder}))
+        except core.ProcessingCancelled:
+            q.put(("stopped", None))
         except Exception as error:
             core._log_exc("batch worker", error)
             q.put(("error", str(error)[:300]))
@@ -493,11 +617,15 @@ class SectionCore:
         except Exception as error:
             core._log_exc("poll", error)
 
+    def set_queued(self, paths):
+        for path in paths:
+            self.set_state(path, "queued")
+
     def finish_run(self, status_key: str, kind: str):
+        self._batch_paths = []
         self.is_running = False
         self._edit_busy = False
         self._recovery_busy = False
-        self._futures = []
         self.ui_running(False)
         self.ui_status(core.t(status_key), kind)
 
@@ -530,11 +658,25 @@ class SectionCore:
             self.ui_status(t("done"), "ok")
         elif kind == "file":
             self.set_state(item[1], item[2], item[3])
+        elif kind == "import_rows":
+            self._import_added += len(self._append_entries(item[1], sort=False))
+        elif kind == "import_end":
+            self.apply_sort(self.sort_mode())
+            self.ui_busy(False)
+            self.finish_run("stopped" if item[2] else "ready", "warn" if item[2] else "ok")
+            self.ui_count_changed()
+            if item[3] and not item[2]:
+                self.ui_other_files(item[3], self._import_added, item[1])
+            else:
+                self.show_toast(t("import_report").format(n=self._import_added, skipped=item[1]),
+                                "warn" if item[1] or item[2] else "ok")
         elif kind == "file_all":
-            for path in item[1]:
-                self.set_state(path, "queued", None)
+            self.set_queued(item[1])
         elif kind == "file_result":
-            self.retarget(item[1], item[2])
+            self.retarget(*item[1:])
+        elif kind == "retained":
+            if item[1] in self._originals:
+                self._originals[item[1]] = item[2]
         elif kind == "run_summary":
             done, total, saved = item[1], item[2], item[3]
             self.ui_summary(t("sum_run").format(done=done, total=total, size=core.human_size(saved)))
@@ -556,24 +698,36 @@ class SectionCore:
             if payload.get("not_moved"):
                 text += "\n" + t("toast_orig_busy").format(n=payload["not_moved"])
             self.show_toast(text, "warn" if warning else "ok", action)
-        elif kind == "stopped":
-            self.finish_run("stopped", "warn")
-            self.show_toast(t("stopped"), "warn")
-        elif kind == "error":
+        elif kind in ("stopped", "error"):
+            if self._batch_paths:
+                self._finish_interrupted()
+            if kind == "stopped":
+                self.finish_run("stopped", "warn")
+                self.show_toast(t("stopped"), "warn")
+                return
             self.finish_run("error", "err")
             if item[1]:
                 self.show_toast(str(item[1]), "err")
         else:
             self.ui_section_message(item)
 
+    def _finish_interrupted(self):
+        interrupted = pending = 0
+        for path in self._batch_paths:
+            state = self._states.get(path)
+            if state in ("run", "prog"):
+                self.set_state(path, "interrupted")
+                interrupted += 1
+            elif state in ("new", "queued"):
+                self.set_state(path, "new")
+                pending += 1
+        self.ui_summary(core.t("stopped_summary").format(
+            completed=len(self._batch_paths) - interrupted - pending, active=interrupted, pending=pending))
+
     def leave(self):
-        """The window is closing or rebuilding: stop work and keep settings."""
+        """The window is closing or rebuilding: keep settings."""
         if self.is_running:
             core.stop_flag.set()
-            try:
-                core.kill_active_processes()
-            except Exception:
-                pass
         settings = None
         try:
             settings = self.collect_settings()
