@@ -188,6 +188,12 @@ def is_frozen() -> bool:
         return True
     if getattr(sys, "__nuitka_binary_dir", None):
         return True
+    # The native Windows launcher embeds CPython without setting sys.frozen.
+    # Register the launcher itself with Explorer only for its bundled script.
+    exe = os.path.abspath(sys.executable or "")
+    if os.path.basename(exe).lower() == "nexusoptimizer.exe":
+        entry = os.path.join(os.path.dirname(exe), "app", "NexusPDFOptimizer.py")
+        return os.path.normcase(os.path.abspath(__file__)) == os.path.normcase(entry)
     return False
 
 
