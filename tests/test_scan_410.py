@@ -1,4 +1,5 @@
 """Standalone offscreen checks for scanner import, recovery and safe close."""
+import logging
 import os
 import sys
 import tempfile
@@ -248,4 +249,8 @@ def scenario(root):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="nx_scan_410_") as folder:
-        scenario(Path(folder))
+        try:
+            scenario(Path(folder))
+        finally:
+            # Windows keeps the temporary profile locked while nexus.log is open.
+            logging.shutdown()

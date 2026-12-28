@@ -1,6 +1,7 @@
 """4.1 queue acceptance tests using a private profile and synthetic images."""
 from pathlib import Path
 import json
+import logging
 import os
 import sys
 import tempfile
@@ -192,4 +193,8 @@ def run(root):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
-        run(Path(directory))
+        try:
+            run(Path(directory))
+        finally:
+            # Windows keeps the temporary profile locked while nexus.log is open.
+            logging.shutdown()
