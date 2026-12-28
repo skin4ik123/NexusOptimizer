@@ -68,7 +68,9 @@ def scenario(root):
     sec.open_after_toggle.setChecked(False)
 
     def settled():
-        assert qh.pump(app, lambda: not sec.is_running, 10)
+        # The first export also loads the PDF runtime on a cold Windows VM.
+        # This is a completion check, not a wall-clock benchmark.
+        assert qh.pump(app, lambda: not sec.is_running, 45), sec.status_label.text()
 
     def dismiss():
         box = QApplication.activeModalWidget()
@@ -239,7 +241,7 @@ def scenario(root):
     assert store.unsaved_count() == 5
     with patch.object(scan, "_close_choice", return_value="export") as decision:
         assert not window.close() and not window._closing
-        assert qh.pump(app, lambda: window._close_done, 15)
+        assert qh.pump(app, lambda: window._close_done, 45)
         assert decision.call_count == 1
     assert len(list((root / "out").glob("*.pdf"))) == 2
     assert not store.DIR.exists()
