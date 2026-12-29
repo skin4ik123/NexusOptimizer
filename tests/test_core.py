@@ -20,6 +20,26 @@ from NexusPDFOptimizer import (  # noqa: E402
 )
 
 
+def test_explorer_command_for_bundled_windows_host():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    root = os.path.abspath("Nexus Optimizer")
+    entry = os.path.join(root, "app", "NexusPDFOptimizer.py")
+    exe = os.path.join(root, "NexusOptimizer.exe")
+    with patch.object(nexus, "sys", SimpleNamespace(executable=exe)), patch.object(nexus, "__file__", entry):
+        assert nexus.is_frozen()
+        assert nexus._shell_command() == f'"{exe}" "%1"'
+        with patch.object(nexus, "__file__", os.path.join(root, "other", "NexusPDFOptimizer.py")):
+            assert not nexus.is_frozen()
+        python = os.path.join(root, "python.exe")
+        nexus.sys.executable = python
+        assert not nexus.is_frozen()
+        assert nexus._shell_command() == f'"{python}" "{entry}" "%1"'
+        nexus.sys.frozen = True
+        assert nexus.is_frozen()
+
+
 def test_safe_int():
     assert safe_int("42") == 42
     assert safe_int("42,7") == 42

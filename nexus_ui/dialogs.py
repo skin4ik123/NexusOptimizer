@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 
 from PIL import Image
-from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtCore import QEvent, QSize, Qt, QTimer
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QScrollArea,
                                QVBoxLayout, QWidget)
 
@@ -49,7 +49,10 @@ class ComparisonDialog(_FittedDialog):
         self.messages = queue.Queue()
         self.images = None
         self._closed = False
-        self.setWindowTitle(t("preview_title"))
+        self._actual = bool(payload.get("original"))
+        self._center = (0.5, 0.5)
+        self._drag = None
+        self.setWindowTitle(t("compare_actual" if self._actual else "preview_title"))
         self.setMinimumSize(820, 560)
         _center(self, section, 1080, 740)
         root = QVBoxLayout(self)
@@ -75,6 +78,7 @@ class ComparisonDialog(_FittedDialog):
             col.addWidget(w.label(t(key), "strong"), 0, Qt.AlignmentFlag.AlignHCenter)
             frame = QLabel("…")
             frame.setObjectName("Inset")
+            frame.installEventFilter(self)
             frame.setAlignment(Qt.AlignmentFlag.AlignCenter)
             frame.setMinimumSize(220, 220)
             frame.setStyleSheet(f"QLabel#Inset {{ background: {THEME.palette.layer_alt}; border: 1px solid "
@@ -85,6 +89,8 @@ class ComparisonDialog(_FittedDialog):
         root.addLayout(body, 1)
         foot = QHBoxLayout()
         self.note = w.label(t("preview_sample") if kind == "pdf" else "", "caption", wrap=True)
+        if self._actual:
+            self.note.setText(t("actual_note"))
         foot.addWidget(self.note, 1)
         if kind == "pdf":
             foot.addWidget(w.label(t("preview_page")))
@@ -113,6 +119,10 @@ class ComparisonDialog(_FittedDialog):
         self.section._preview_busy = True
         payload = {**self.payload, "page": page, "op": "preview"}
         self.status.setText(t("preview_loading"))
+        self.images = None
+        self._center = (0.5, 0.5)
+        for frame in self.pictures:
+            frame.setText("…")
         if self.kind == "pdf":
             self.page_combo.setEnabled(False)
         kind, messages = self.kind, self.messages
@@ -127,6 +137,12 @@ class ComparisonDialog(_FittedDialog):
                     for encoded in result.pop("images"):
                         with Image.open(io.BytesIO(base64.b64decode(encoded))) as image:
                             result["pil"].append(image.copy())
+                elif self._actual:
+                    paths = (payload["original"], payload["input"])
+                    result = {"pil": [core.ScanSessionStore.open_image(path, (2600, 2600)).convert("RGB")
+                                      for path in paths],
+                              "original_bytes": Path(paths[0]).stat().st_size,
+                              "new_bytes": Path(paths[1]).stat().st_size, "status": "OK"}
                 else:
                     core.TEMP_DIR.mkdir(parents=True, exist_ok=True)
                     suffix = ".jpg" if payload["format"].upper() in ("JPEG", "JPG") else "." + payload["format"].lower()
@@ -168,7 +184,9 @@ class ComparisonDialog(_FittedDialog):
                     self.page_combo.addItems([str(i + 1) for i in range(result["pages"])])
                     self.page_combo.setCurrentText(str(result["page"] + 1))
                     self.page_combo.blockSignals(False)
-                    self.note.setText(t("preview_target_sample" if self.payload.get("target_bytes") else "preview_sample"))
+                    if not self._actual:
+                        key = "preview_target_sample" if self.payload.get("target_bytes") else "preview_sample"
+                        self.note.setText(t(key))
                 elif result.get("status") in ("OK_TARGET_MISSED", "err_target_unreachable"):
                     self.note.setText(t("target_missed"))
                 self._draw()
@@ -180,6 +198,28 @@ class ComparisonDialog(_FittedDialog):
         if self.images:
             self._redraw.start()
 
+    def eventFilter(self, obj, event):
+        if obj in self.pictures and self.images and self.view_mode == "detail":
+            kind = event.type()
+            if kind == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+                self._drag = (event.position(), self._center)
+                obj.setCursor(Qt.CursorShape.ClosedHandCursor)
+                return True
+            if kind == QEvent.Type.MouseMove and self._drag:
+                origin, (cx, cy) = self._drag
+                delta = event.position() - origin
+                width, height = self.images[1].size
+                scale = self.devicePixelRatioF() or 1.0
+                self._center = (min(1., max(0., cx - delta.x() * scale / width)),
+                                min(1., max(0., cy - delta.y() * scale / height)))
+                self._redraw.start(16)
+                return True
+            if kind == QEvent.Type.MouseButtonRelease and self._drag:
+                self._drag = None
+                obj.setCursor(Qt.CursorShape.OpenHandCursor)
+                return True
+        return super().eventFilter(obj, event)
+
     def _draw(self):
         if self._closed or not self.images:
             return
@@ -189,12 +229,15 @@ class ComparisonDialog(_FittedDialog):
         reference = self.images[1]
         ratio_dev = self.devicePixelRatioF() or 1.0
         for image, frame in zip(self.images, self.pictures):
+            if not self._drag:
+                frame.setCursor(Qt.CursorShape.OpenHandCursor if detail else Qt.CursorShape.ArrowCursor)
             if detail:
                 crop_w = min(reference.width, int(width * ratio_dev))
                 crop_h = min(reference.height, int(height * ratio_dev))
                 cw = min(image.width, int(crop_w * image.width / reference.width))
                 ch = min(image.height, int(crop_h * image.height / reference.height))
-                left, top = (image.width - cw) // 2, (image.height - ch) // 2
+                left = max(0, min(image.width - cw, round(image.width * self._center[0] - cw / 2)))
+                top = max(0, min(image.height - ch, round(image.height * self._center[1] - ch / 2)))
                 view = image.crop((left, top, left + cw, top + ch))
             else:
                 view = image.copy()

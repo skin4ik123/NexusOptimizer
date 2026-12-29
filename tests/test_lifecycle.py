@@ -87,6 +87,7 @@ def scenario(name, root):
     nx.ScanSessionStore.save([str(scan)])
     if name == "seed":
         image.save(root / "exported.png")
+        nx.ScanSessionStore.save([str(scan)], exported=True)
         settings = nx.load_settings()
         settings.update(last_section="scan", sound=False)
         nx.save_settings(settings)

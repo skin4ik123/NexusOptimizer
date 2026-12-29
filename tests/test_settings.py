@@ -265,6 +265,7 @@ try:
         sec.recurse_toggle.setChecked(flag)
         sec.clear_files()
         sec.add_paths([str(folder)])
+        assert pump(lambda: not sec.is_running, 15), "directory import timed out"
         check(f"pdf include subfolders = {flag}", len(sec.files) == (2 if flag else 1), sec.files)
     sec.recurse_toggle.setChecked(False)
     _d, files = copies([scan_color], "pdf-target")

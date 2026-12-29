@@ -107,6 +107,9 @@ class PdfSection(FileSection):
                        "quality": self.q_slider.value(), "gray": self.gray_toggle.isChecked(),
                        "target_bytes": self.target_bytes()}
 
+    def output_extension(self, path):
+        return ".pdf"
+
     def start(self):
         if not self._can_begin():
             return
@@ -115,8 +118,7 @@ class PdfSection(FileSection):
             return
         preset, dpi, quality = self.preset(), self.dpi_slider.value(), self.q_slider.value()
         gray, multi = self.gray_toggle.isChecked(), self.multi_toggle.isChecked()
-        workers = core.resource_workers(core.effective_workers(self.workers_setting(), 8, len(self.files)),
-                                        self.files, "pdf") if multi else 1
+        workers = core.effective_workers(self.workers_setting(), 8, len(self.files)) if multi else 1
         target_bytes = self.target_bytes()
         pages_workers = core.effective_workers(self.workers_setting(), 8, 8) if multi else 1
         queue_ = self.msg_queue
@@ -269,6 +271,10 @@ class ImageSection(FileSection):
                          "max_side": safe_int(self.max_edit.text(), 0, 0, 20000), "smart": self.smart_toggle.isChecked(),
                          "effort": self.effort(), "target_bytes": self.target_bytes()}
 
+    def output_extension(self, path):
+        fmt = self.fmt_combo.currentText().lower()
+        return ".jpg" if fmt == "jpeg" else f".{fmt}"
+
     def start(self):
         if not self._can_begin():
             return
@@ -277,10 +283,9 @@ class ImageSection(FileSection):
             return
         quality, max_side = self.q_slider.value(), safe_int(self.max_edit.text(), 0, 0, 20000)
         fmt, smart, multi = self.fmt_combo.currentText(), self.smart_toggle.isChecked(), self.multi_toggle.isChecked()
-        workers = core.resource_workers(core.effective_workers(self.workers_setting(), 12, len(self.files)),
-                                        self.files, "image") if multi else 1
+        workers = core.effective_workers(self.workers_setting(), 12, len(self.files)) if multi else 1
         effort, target_bytes = self.effort(), self.target_bytes()
-        ext = ".jpg" if fmt.upper() == "JPEG" else f".{fmt.lower()}"
+        ext = self.output_extension(None)
         self.launch_batch(ext_fn=lambda inp: ext, workers=workers, mode="Photo",
                           serial_fn=lambda i, o, pcb: core.process_image(i, o, quality, max_side, fmt, smart,
                                                                          effort, target_bytes))
@@ -318,6 +323,15 @@ class ImageSection(FileSection):
         self._start_task(work)
 
 
+def _video_text(ru, en):
+    return en if core.LANG == "en" else ru
+
+
+def _video_format(codec, extension):
+    container = "WebM" if extension.lower() == "webm" else extension.upper()
+    return f"{codec} · {container}"
+
+
 class VideoSection(FileSection):
     EXTS = core.VIDEO_EXTS
     EMPTY_KEY = "add_videos"
@@ -327,12 +341,17 @@ class VideoSection(FileSection):
     START_LABEL = "compress_selected_video"
     SORT_KEY = "vid_sort"
     MORE_SUMMARY = "more_vid"
-    _HW_NAMES = {"h264_qsv": "Intel QSV", "h264_nvenc": "NVIDIA NVENC", "h264_amf": "AMD AMF", "h264_mf": "Windows MF"}
 
     def __init__(self, app):
         self._applying = True
+        self._hardware = {}
+        self._probing = False
+        self._reported_retries = set()
         super().__init__(app, t("video"))
-        self._start_task(self._detect_ffmpeg, name="video-encoders")
+        self.codec_combo.currentTextChanged.connect(self._refresh_video)
+        self.container_combo.currentTextChanged.connect(self._refresh_video)
+        self.hw_toggle.toggled.connect(self._refresh_video)
+        self._refresh_video()
 
     def build_settings(self, card, more):
         self.vid_presets = {t(k): (k, codec, crf, preset, h, a) for k, codec, crf, preset, h, a in core.VID_PRESETS}
@@ -359,7 +378,8 @@ class VideoSection(FileSection):
         self.audio_edit.setFixedWidth(70)
         more.addLayout(self.row(t("encode_speed"), self.speed_combo, 14, t("max_height"), self.height_edit, 14,
                                 t("audio_kbps"), self.audio_edit))
-        more.addWidget(w.label(t("video_hint"), "tertiary"))
+        self.video_hint = w.label("", "tertiary", wrap=True)
+        more.addWidget(self.video_hint)
         self.build_common_more(more, template_key="vid_rename", workers=False, outdir_key="vid_outdir")
         self.metadata_toggle = w.ToggleSwitch(t("strip_metadata"), bool(self.settings.get("vid_strip_metadata", True)))
         more.addLayout(self.row(self.metadata_toggle))
@@ -397,18 +417,97 @@ class VideoSection(FileSection):
         finally:
             self._applying = False
 
-    def _detect_ffmpeg(self):
-        ff = core.find_ffmpeg()
-        if not ff:
-            self.msg_queue.put(("log", "⚠ " + t("ffmpeg_no")))
-            return
-        self.msg_queue.put(("log", t("ffmpeg_ok") + f" — {os.path.basename(ff)}"))
-        hw = core.hw_encoders_available()
-        if hw:
-            self.msg_queue.put(("badge", f"⚡ GPU: {self._HW_NAMES.get(hw[0], hw[0])}"))
-            self.msg_queue.put(("log", "⚡ " + t("hw_found") + ", ".join(hw)))
+    def output_extension(self, path):
+        return core.video_out_ext(self.codec_combo.currentText(), self.container_combo.currentText())
+
+    def _detect_ffmpeg(self, codec):
+        # Probe only the effective codec. The user may have changed the
+        # selection by the time we finish, so tag the reply with that codec.
+        encoders = None
+        try:
+            if core.find_ffmpeg():
+                encoders = core.working_hw_encoders(codec)
+            else:
+                encoders = []
+                self.msg_queue.put(("log", "⚠ " + t("ffmpeg_no")))
+        except core.ProcessingCancelled:
+            pass
+        except Exception as error:
+            # An optional probe must not finish an unrelated active batch.
+            core._log_exc("video encoder probe", error)
+            encoders = []
+        finally:
+            self.msg_queue.put(("video_probe", codec, encoders))
+
+    def _refresh_video(self):
+        out, codec = core._resolve_video_out("video", self.codec_combo.currentText(),
+                                             self.container_combo.currentText())
+        fmt = _video_format(codec, os.path.splitext(out)[1][1:])
+        supported = codec in core.HW_PRIORITY
+        self.hw_toggle.setEnabled(supported)
+        check_hw = supported and self.hw_toggle.isChecked()
+        hw = self._hardware.get(codec) if check_hw else []
+        if hw is None:
+            if not self._probing and not self.is_running and not core.stop_flag.is_set():
+                self._probing = True
+                self._start_task(self._detect_ffmpeg, args=(codec,), name="video-encoders")
+            hint = _video_text("Проверка GPU…", "Checking GPU…") if self._probing else "GPU / CPU"
+            speed = not self._probing and codec in ("H.264", "H.265")
         else:
-            self.msg_queue.put(("log", t("hw_none")))
+            # The current FFmpeg arguments use the speed preset only for QSV
+            # and the x264/x265 software encoders. Preserve the stored choice.
+            speed = hw[0].endswith("_qsv") if hw else codec in ("H.264", "H.265")
+            if hw:
+                hint = _video_text(f"Доступен {hw[0]}", f"{hw[0]} available")
+            elif check_hw:
+                hint = _video_text("GPU недоступен · CPU", "GPU unavailable · CPU")
+            else:
+                hint = "CPU"
+            if not speed:
+                hint += _video_text(" · Скорость задаёт кодировщик", " · Encoder controls speed")
+        self.speed_combo.setEnabled(speed)
+        self.video_hint.setText(fmt + " · " + hint + _video_text(
+            " · Чем ниже CRF, тем выше качество", " · Lower CRF gives higher quality"))
+        if not self.is_running:
+            self.set_badge(fmt)
+
+    def ui_running(self, on):
+        super().ui_running(on)
+        if on:
+            self._reported_retries.clear()
+        else:
+            self._refresh_video()
+
+    def ui_section_message(self, item):
+        if item[0] == "video_probe":
+            _, codec, encoders = item
+            self._probing = False
+            if encoders is not None:
+                self._hardware[codec] = encoders
+            self._refresh_video()
+        elif item[0] == "video_encoder":
+            _, path, codec, extension, device, name, previous = item
+            fmt = _video_format(codec, extension)
+            encoder = f"{device} · {name}"
+            self.set_badge(fmt)
+            self.list.model_.update_info(path, right=encoder, right_accent=True, encoder=f"{fmt} · {encoder}")
+            self._log(f"{os.path.basename(path)} · {fmt} · {encoder}")
+            # A failed second GPU can still fall back to the CPU. Announce
+            # each device transition once, even in a long batch.
+            if previous and device not in self._reported_retries:
+                self._reported_retries.add(device)
+                self.show_toast(_video_text(f"Ошибка {previous}. Повтор через {encoder}",
+                                            f"{previous} failed. Retrying with {encoder}"), "warn")
+        else:
+            super().ui_section_message(item)
+
+    def ui_row_state(self, path, state, data=None):
+        row = self.list.model_.info.get(path)
+        if row and state not in ("prog", "done", "warn"):
+            row.update(right="", right_accent=False)
+            if state in ("queued", "run"):
+                row.pop("encoder", None)
+        super().ui_row_state(path, state, data)
 
     def apply_settings(self):
         self._applying = True
@@ -461,18 +560,21 @@ class VideoSection(FileSection):
         crf, preset = self.crf_slider.value(), self.speed_combo.currentText()
         height = safe_int(self.height_edit.text(), 0, 0, 8700)
         audio = safe_int(self.audio_edit.text(), 128, 0, 320)
-        use_hw, strip = self.hw_toggle.isChecked(), self.metadata_toggle.isChecked()
-        workers = core.resource_workers(min(2, len(self.files)), self.files, "video") if self.multi_toggle.isChecked() else 1
-        ext = core.video_out_ext(codec, container)
+        use_hw = self.hw_toggle.isChecked() and self.hw_toggle.isEnabled()
+        strip = self.metadata_toggle.isChecked()
+        workers = min(2, len(self.files)) if self.multi_toggle.isChecked() else 1
+        ext = self.output_extension(None)
         queue_ = self.msg_queue
+
+        def encode(inp, out, put_prog):
+            return core.process_video(
+                inp, out, codec, crf, preset, height, audio, container, use_hw,
+                progress_cb=put_prog, strip_metadata=strip,
+                encoder_cb=lambda *args: queue_.put(("video_encoder", inp, *args)))
 
         def single(inp, out, put_prog):
             queue_.put(("log", t("encoding_one") + os.path.basename(inp)))
-            result = core.process_video(inp, out, codec, crf, preset, height, audio, container, use_hw,
-                                        progress_cb=lambda f, txt: put_prog(f, txt), strip_metadata=strip)
-            return result, out
+            return encode(inp, out, put_prog), out
 
         self.launch_batch(ext_fn=lambda inp: ext, workers=workers, mode="Video", single_fn=single,
-                          serial_fn=lambda i, o, pcb: core.process_video(i, o, codec, crf, preset, height, audio,
-                                                                         container, use_hw,
-                                                                         lambda f, txt: pcb(f, txt), strip))
+                          serial_fn=encode)

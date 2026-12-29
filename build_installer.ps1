@@ -107,6 +107,10 @@ if ($LASTEXITCODE -ne 0) { Fail "GUI/cleanup lifecycle tests failed" }
 if ($LASTEXITCODE -ne 0) { Fail "scanner page grid / file list tests failed" }
 & ".\.venv\Scripts\python.exe" "tests\test_settings.py"
 if ($LASTEXITCODE -ne 0) { Fail "settings tests failed" }
+foreach ($suite in @("queue", "media", "scan", "pdf")) {
+    & ".\.venv\Scripts\python.exe" "tests\test_${suite}_410.py"
+    if ($LASTEXITCODE -ne 0) { Fail "4.1 $suite checks failed" }
+}
 & ".\.venv\Scripts\python.exe" "tests\test_packaged.py" --exe (Join-Path $payload "NexusOptimizer.exe")
 if ($LASTEXITCODE -ne 0) { Fail "windowed executable PDF worker tests failed" }
 

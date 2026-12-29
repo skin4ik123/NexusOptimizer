@@ -4,18 +4,17 @@
 
 # Nexus Optimizer
 
-### Smaller files, same look — on your own computer.
+### Compress files and scan to PDF on Windows.
 
-Compress PDFs, photos and video, and scan straight to PDF. Everything runs on
-your own processor: no account, no upload, no subscription. Imported originals and exported documents are preserved. Temporary scans
-and session lists are cleared on normal close; unfinished scans can be recovered
-after a crash.
+Pick a few PDFs, photos or videos, or process a whole folder. Preview the file
+destinations, then compare the results with the originals. Everything runs on
+your PC, including video encoding on supported GPUs. No account or upload required.
 
-[![Version](https://img.shields.io/github/v/tag/skin4ik123/NexusOptimizer?label=version&sort=semver&color=0e7c6b&style=flat-square)](https://nexus.internetdeco.com) [![Windows](https://img.shields.io/badge/Windows%2010%20%C2%B7%2011-64--bit-0ea5e9?style=flat-square&logo=windows&logoColor=white)](https://nexus.internetdeco.com) [![Python](https://img.shields.io/badge/Python-3.13-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/) [![Licence](https://img.shields.io/badge/licence-AGPL--3.0-7c3aed?style=flat-square)](LICENSE) [![Telemetry](https://img.shields.io/badge/telemetry-none-10b981?style=flat-square)](#privacy)
+[![Version](https://img.shields.io/github/v/tag/skin4ik123/NexusOptimizer?label=version&sort=semver&color=0e7c6b&style=flat-square)](https://nexus.internetdeco.com/nexusoptimizer) [![Windows](https://img.shields.io/badge/Windows%2010%20%C2%B7%2011-64--bit-0ea5e9?style=flat-square&logo=windows&logoColor=white)](https://nexus.internetdeco.com/nexusoptimizer) [![Python](https://img.shields.io/badge/Python-3.13-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/) [![Licence](https://img.shields.io/badge/licence-AGPL--3.0-7c3aed?style=flat-square)](LICENSE) [![Telemetry](https://img.shields.io/badge/telemetry-none-10b981?style=flat-square)](#privacy)
 
-**[Download](https://nexus.internetdeco.com)** · [Website](https://nexus.internetdeco.com) · [Support the work](#support-the-work)
+**[Download for Windows x64](https://nexus.internetdeco.com/nexusoptimizer#download)** · [Website](https://nexus.internetdeco.com/nexusoptimizer) · [Support the work](#support-the-work)
 
-<img src="docs/images/main.png" alt="Nexus Optimizer main window">
+<img src="docs/images/main.png" alt="Two of seven PDFs selected for compression in Nexus Optimizer 4.1.0">
 
 </div>
 
@@ -27,7 +26,7 @@ a fair trade.
 
 <div align="center">
 
-[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-support-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/clfankitm8) [![Binance Pay](https://img.shields.io/badge/Binance%20Pay-90127003-F0B90B?style=for-the-badge&logo=binance&logoColor=black)](https://nexus.internetdeco.com/#support) [![USDT TRC20](https://img.shields.io/badge/USDT-TRC20-26A17B?style=for-the-badge&logo=tether&logoColor=white)](https://nexus.internetdeco.com/#support)
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-support-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/clfankitm8) [![Binance Pay](https://img.shields.io/badge/Binance%20Pay-90127003-F0B90B?style=for-the-badge&logo=binance&logoColor=black)](https://nexus.internetdeco.com/nexusoptimizer#support) [![USDT TRC20](https://img.shields.io/badge/USDT-TRC20-26A17B?style=for-the-badge&logo=tether&logoColor=white)](https://nexus.internetdeco.com/nexusoptimizer#support)
 
 </div>
 
@@ -42,7 +41,7 @@ TLbuKujXxfZgAobVsQZ9igTFiGCB12x6Tq
 ```
 
 All methods, with QR codes, are on the
-[website](https://nexus.internetdeco.com/#support). Stars and bug reports help
+[website](https://nexus.internetdeco.com/nexusoptimizer#support). Stars and bug reports help
 just as much as money.
 
 ## What it does
@@ -62,14 +61,32 @@ A Windows 11-style interface (Qt) that runs on Windows 10 as well; Russian and E
 
 <table>
 <tr>
-<td width="50%"><img src="docs/images/photos.png" alt="Photo compression"></td>
-<td width="50%"><img src="docs/images/video.png" alt="Video compression"></td>
+<td width="33%"><img src="docs/images/photos.png" alt="Photo thumbnails with file sizes before and after compression"></td>
+<td width="33%"><img src="docs/images/video.png" alt="Video queue with codec, resolution and encoding speed controls"></td>
+<td width="33%"><img src="docs/images/scanner.png" alt="Scanner with two of ten pages selected"></td>
 </tr>
 <tr>
-<td align="center"><b>Photos</b><br>batch resize and recompress, HEIC included</td>
-<td align="center"><b>Video</b><br>GPU encoding, detected automatically</td>
+<td align="center"><b>Photos</b><br>Check the savings for each image</td>
+<td align="center"><b>Video</b><br>Choose a codec and size</td>
+<td align="center"><b>Scanner</b><br>Review pages before export</td>
 </tr>
 </table>
+
+## Working with a queue
+
+Select rows and press **Ctrl+Enter** to compress that selection. With no selection,
+the main button processes every eligible row. Its count tells you what will run.
+After a stop, unfinished rows are selected for the next run. To compare a saved
+result with the actual original, select its row and choose **Compare with original**.
+
+Check the output line before starting. When saving next to the source, the original
+moves to the `original` subfolder or gets the `_original_` prefix. Set a separate
+output folder to leave original names and locations unchanged. The preview uses
+the first file and actual names may change if another program creates a file.
+
+Before closing a scan session, export the pages you want to keep and review the
+recovery list. A failed or partial export keeps the window open. Deliberately
+discarding the session deletes its temporary pages.
 
 ## Compression controls
 
@@ -110,18 +127,26 @@ contains file contents.
 ## Installing
 
 Download `NexusOptimizer-Setup-<version>.exe` from the
-[website](https://nexus.internetdeco.com) and run it. It installs for the current
+[website](https://nexus.internetdeco.com/nexusoptimizer#download) and run it. It installs for the current
 user by default and needs no administrator rights.
+
+The 4.1.0 installer is unsigned. Windows may show an unknown publisher.
+Compare the file's SHA-256 with the value on the download page or in the
+[GitHub release](https://github.com/skin4ik123/NexusOptimizer/releases/tag/v4.1.0).
 
 Silent install:
 
 ```powershell
-NexusOptimizer-Setup-4.0.3.exe /S
-NexusOptimizer-Setup-4.0.3.exe /S /allusers /nodesktop
-NexusOptimizer-Setup-4.0.3.exe /S /dir="C:\Apps\Nexus Optimizer" /nomenu
+NexusOptimizer-Setup-4.1.0.exe /S
+NexusOptimizer-Setup-4.1.0.exe /S /allusers /nodesktop
+NexusOptimizer-Setup-4.1.0.exe /S /dir="C:\Apps\Nexus Optimizer" /nomenu
 ```
 
 ## Building from source
+
+For the embedded runtime used in Setup 4.1.0 and the portable x64 ZIP, see the
+[build notes](tools/portable/README.md). The Windows build below packages the
+application with PyInstaller.
 
 Requires Windows, Python 3.11+, the [.NET 10 SDK](https://dotnet.microsoft.com/download)
 (it also builds the .NET Framework 4.6.2 installer and scanner worker) and

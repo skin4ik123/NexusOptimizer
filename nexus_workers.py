@@ -15,7 +15,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from nexus_support import ProcessingCancelled, cleanup_stage_journal
+from nexus_support import AtomicOutput, ProcessingCancelled, cleanup_stage_journal, paths_alias
 
 _runtime = {}
 _local = threading.local()
@@ -183,10 +183,21 @@ def request_pdf(payload, progress=None):
 
 def run_pdf(inp, out, preset, dpi, quality, gray, progress=None, threads=1, target_bytes=0):
     try:
-        return tuple(request_pdf({"op": "compress", "input": inp, "output": out,
-                                  "preset": preset, "dpi": dpi, "quality": quality,
-                                  "gray": gray, "threads": threads,
-                                  "target_bytes": target_bytes}, progress))
+        if paths_alias(inp, out):
+            size = os.path.getsize(inp) if os.path.isfile(inp) else 0
+            return inp, False, "err_same_file", size, size
+        # The child may be killed after its own atomic save but before its
+        # reply reaches us. Only publish once the parent received success.
+        with AtomicOutput(out, _runtime["temp_root"], _runtime["stop"]) as stage:
+            result = tuple(request_pdf({"op": "compress", "input": inp, "output": stage.path,
+                                        "preset": preset, "dpi": dpi, "quality": quality,
+                                        "gray": gray, "threads": threads,
+                                        "target_bytes": target_bytes}, progress))
+            if result[1]:
+                if not result[4] or os.path.getsize(stage.path) != result[4]:
+                    raise RuntimeError("err_bad_result")
+                stage.commit()
+            return result
     except ProcessingCancelled:
         return inp, False, "stopped", os.path.getsize(inp) if os.path.isfile(inp) else 0, 0
     except Exception as error:

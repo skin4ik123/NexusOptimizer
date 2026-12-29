@@ -47,5 +47,9 @@ def section(app, window, name):
 
 
 def close(app, window, timeout=30):
-    window.close()
+    # Synthetic sessions are deliberately discarded by the test harness.
+    # Interactive decisions are exercised separately in test_scan_410.
+    from unittest.mock import patch
+    with patch("nexus_ui.sections.scan._close_choice", return_value="discard"):
+        window.close()
     assert pump(app, lambda: window._close_done, timeout), "Normal close did not finish"
